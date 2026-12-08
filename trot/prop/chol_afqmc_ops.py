@@ -128,11 +128,22 @@ def _resolve_packed_cholesky(chol, *, dtype, packed_cholesky):
     return packed
 
 
+def _upper_flat_indices(n: int) -> np.ndarray:
+    """Row-major flat indices of the upper triangle of an ``n x n`` matrix."""
+    rows, cols = np.triu_indices(n)
+    return (rows * n + cols).astype(np.int32)
+
+
 def _pack_symmetric_chol(chol: jax.Array) -> jax.Array:
-    """Pack the upper triangle of each symmetric Cholesky matrix."""
+    """Pack the upper triangle of each symmetric Cholesky matrix.
+
+    A one-dimensional take over host-computed flat indices. The two-index gather
+    ``chol[:, rows, cols]`` returned wrong values on H100 GPUs for 43 x 43
+    matrices (errors of order one), while one-dimensional gathers were exact.
+    """
     n = int(chol.shape[1])
-    rows, cols = jnp.triu_indices(n)
-    return chol[:, rows, cols]
+    flat = chol.reshape(chol.shape[0], n * n)
+    return jnp.take(flat, jnp.asarray(_upper_flat_indices(n)), axis=1)
 
 
 def _unpack_symmetric_upper(packed: jax.Array, n: int) -> jax.Array:

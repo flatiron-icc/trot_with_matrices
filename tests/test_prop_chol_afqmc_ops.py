@@ -12,7 +12,9 @@ from trot.prop.chol_afqmc_ops import (
     _make_vhs_split_flat,
     _mf_shifts,
     _packed_upper_size,
+    _prepare_chol_for_vhs,
     _sum_chol_squares,
+    _unpack_symmetric_upper,
     make_trotter_ops,
 )
 
@@ -117,6 +119,23 @@ def test_build_prop_ctx_with_multiple_cholesky_batches_matches_direct_exponentia
     np.testing.assert_allclose(ctx.exp_h1_half, expected, rtol=1.0e-12, atol=1.0e-12)
     np.testing.assert_allclose(ctx.mf_shifts, shifts, rtol=1.0e-12, atol=1.0e-12)
     np.testing.assert_allclose(ctx.h0_prop, -ham.h0 - 0.5 * np.sum(shifts**2))
+
+
+@pytest.mark.parametrize(("n_chol", "norb"), [(9, 6), (267, 43), (343, 57)])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_packed_cholesky_matches_host_upper_triangle(n_chol, norb, dtype):
+    """Device packing is the host upper triangle; unpacking restores the matrices.
+
+    (267, 43) is the HF/cc-pVTZ shape for which the former two-index gather packed
+    wrong values on H100 GPUs.
+    """
+    a = np.random.default_rng(norb).standard_normal((n_chol, norb, norb))
+    chol = a + a.transpose(0, 2, 1)
+    packed = _prepare_chol_for_vhs(jnp.asarray(chol), dtype=dtype, packed_cholesky=True)
+    rows, cols = np.triu_indices(norb)
+    np.testing.assert_array_equal(np.asarray(packed), chol[:, rows, cols].astype(dtype))
+    restored = jax.vmap(lambda x: _unpack_symmetric_upper(x, norb))(packed)
+    np.testing.assert_array_equal(np.asarray(restored), chol.astype(dtype))
 
 
 @pytest.mark.parametrize(
