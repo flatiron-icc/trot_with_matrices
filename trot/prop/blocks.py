@@ -112,6 +112,8 @@ def dump_prop_state_npz(
         "node_encounters": np.asarray(jax.device_get(state.node_encounters)),
     }
 
+    if state.branch is not None:
+        arrays["branch"] = np.asarray(jax.device_get(state.branch))
     walkers = jax.device_get(state.walkers)
     if isinstance(walkers, tuple):
         for i, walker in enumerate(walkers):
@@ -146,6 +148,7 @@ def load_prop_state_npz(path: str | Path) -> PropState:
         pop_control_ene_shift=jnp.asarray(data["pop_control_ene_shift"]),
         e_estimate=jnp.asarray(data["e_estimate"]),
         node_encounters=jnp.asarray(data["node_encounters"]),
+        branch=jnp.asarray(data["branch"]) if "branch" in data.files else None,
     )
 
 
@@ -526,8 +529,18 @@ def block_mixed_estimator(
         meas_ctx=guide_meas_ctx,
     )
 
+    branch_roots = getattr(estimator_ops, "branch_roots", None)
+
     def scan_step(carry: PropState, _x: Any):
-        return step(carry), None
+        state_new = step(carry)
+        if branch_roots is None:
+            return state_new, None
+        # Continue each estimator root: r_new = +-q_new with Re(r_new / r_old) >= 0.
+        roots = wk.vmap_chunked(branch_roots, n_chunks=params.n_chunks, in_axes=(0, None))(
+            state_new.walkers, estimator_data
+        )
+        roots = jnp.where(jnp.real(roots / carry.branch) < 0.0, -roots, roots)
+        return state_new._replace(branch=roots), None
 
     state, _ = lax.scan(scan_step, state, xs=None, length=params.n_prop_steps)
     walkers_new = wk.orthonormalize(state.walkers, sys.walker_kind)
@@ -619,6 +632,17 @@ def block_mixed_estimator(
         n_chunks=params.n_chunks,
         in_axes=(0, None),
     )(state.walkers, estimator_data)
+    estimator_walkers = state.walkers
+    branch_walkers = getattr(estimator_ops, "branch_walkers", None)
+    if branch_roots is not None and branch_walkers is not None:
+        # The components carry the continued roots themselves.
+        estimator_walkers = branch_walkers(state.walkers, state.branch)
+    elif branch_roots is not None:
+        # Orthonormalization leaves the roots unchanged: apply the continued signs.
+        principal = wk.vmap_chunked(branch_roots, n_chunks=params.n_chunks, in_axes=(0, None))(
+            state.walkers, estimator_data
+        )
+        reference_overlaps = reference_overlaps * jnp.prod(state.branch / principal, axis=-1)
     overlap_ratio = reference_overlaps / guide_overlaps
     finite_ratio = jnp.isfinite(overlap_ratio)
     candidate_weights = jnp.where(finite_ratio, guide_weights * overlap_ratio, 0.0)
@@ -628,7 +652,7 @@ def block_mixed_estimator(
             estimator_ops.components,
             n_chunks=params.n_chunks,
             in_axes=(0, None, None, None),
-        )(state.walkers, ham_data, estimator_ctx, estimator_data)
+        )(estimator_walkers, ham_data, estimator_ctx, estimator_data)
         if component_samples.ndim != 2 or component_samples.shape[1] != len(
             estimator_ops.component_names
         ):
@@ -648,7 +672,7 @@ def block_mixed_estimator(
     else:
         assert key_estimator is not None
         estimate = estimator_ops.block_components(
-            state.walkers,
+            estimator_walkers,
             candidate_weights,
             key_estimator,
             params.n_chunks,
@@ -706,12 +730,13 @@ def block_mixed_estimator(
         guide_meas_ops,
     )
     zeta = jax.random.uniform(key_sr)
-    walkers_sr, weights_sr = sr_fn(
-        state.walkers,
-        state.weights,
-        zeta,
-        sys.walker_kind,
-    )
+    if branch_roots is None:
+        walkers_sr, weights_sr = sr_fn(state.walkers, state.weights, zeta, sys.walker_kind)
+        branch_sr = state.branch
+    else:
+        walkers_sr, weights_sr, branch_sr = sr_fn(
+            state.walkers, state.weights, zeta, sys.walker_kind, payload=state.branch
+        )
     overlaps_sr = wk.vmap_chunked(
         guide_meas_ops.overlap,
         n_chunks=params.n_chunks,
@@ -722,6 +747,7 @@ def block_mixed_estimator(
         weights=weights_sr,
         overlaps=overlaps_sr,
         rng_key=key_next,
+        branch=branch_sr,
     )
 
     scalars = {

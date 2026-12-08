@@ -255,8 +255,8 @@ bias kernels and optional observables such as `rdm1`. Measurement contexts
 (`meas_ctx`) hold intermediates such as half-rotated integrals for reuse
 across walkers and blocks.
 
-A projected estimator can measure several components. For PT-CCSD, the
-driver accumulates the components and their weights over production blocks.
+A projected estimator can measure several components. For PT-CCSD and
+SC-CCSD, the driver accumulates the components and their weights over production blocks.
 The estimator then combines their weighted means to obtain the final energy.
 
 ### `prop/` -- Propagation

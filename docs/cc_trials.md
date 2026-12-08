@@ -160,6 +160,98 @@ independent of `target_error` and `n_blocks`. The legacy
 for input compatibility. See [local sampling on multiple devices](afqmc_runtime.md#local-pair-sampling)
 for how the proposal is distributed after tuning.
 
+## Size-consistent CCSD trials
+
+The SC-CCSD trials are size-consistent forms of
+$|\Psi_T\rangle = (1+\hat T_2)|\Phi'\rangle$ with $|\Phi'\rangle = e^{\hat T_1}|\Phi\rangle$,
+built from the CCSD amplitudes with connected $\hat T_2$. For a walker
+$\langle\phi|$, the occupied-space matrix $\mathbf N^{\rm NS}$ and its same- and
+opposite-spin parts, $\mathbf N^{\rm NS} = \mathbf N^{\rm NS}_{ss} + \mathbf N^{\rm NS}_{os}$,
+define four overlaps. The symmetric forms use the symmetric parts, for example
+$\mathbf N = \tfrac12\big(\mathbf N^{\rm NS} + (\mathbf N^{\rm NS})^T\big)$.
+
+| Kind | Overlap |
+| --- | --- |
+| `sc_ccsd` | $\Omega^{\rm SC} = \langle\phi\vert\Phi'\rangle\,\det(\mathbf I + 2\mathbf N/\langle\phi\vert\Phi'\rangle)^{1/2}$ |
+| `sc_ccsd_ns` | $\Omega^{\rm SC;NS}$, the same with $\mathbf N^{\rm NS}$ |
+| `sc_ccsd_ss` | $\Omega^{\rm SC;SS} = \langle\phi\vert\Phi'\rangle\,\det(\mathbf I + 2\mathbf N_{ss}/\langle\phi\vert\Phi'\rangle)^{1/2}\det(\mathbf I + 2\mathbf N_{os}/\langle\phi\vert\Phi'\rangle)^{1/2}$ |
+| `sc_ccsd_ns_ss` | $\Omega^{\rm SC;NS,SS}$, the same with $\mathbf N^{\rm NS}_{ss}$ and $\mathbf N^{\rm NS}_{os}$ |
+
+Each kind's force bias, $v_\gamma = v^0_\gamma + \mathrm{Tr}[\mathbf Y(\hat L_\gamma)]$ (with
+$\mathbf Y_{ss} + \mathbf Y_{os}$ for the spin-separated kinds), and local energy
+$\langle E\rangle$ are evaluated exactly for its overlap. Each kind can be the guide,
+the projected estimator, or both. An SC-CCSD guide measures its own local
+energy unless an estimator is named, and the same kind with the same modes in
+both roles builds one trial. `make_guide` and `make_estimator` accept the same kinds.
+
+```python
+from trot import AFQMC
+
+own = AFQMC(mycc, guide="sc_ccsd")
+mixed = AFQMC(mycc, guide="sc_ccsd_ss", estimator="sc_ccsd")
+pt = AFQMC(mycc, guide="sc_ccsd_ns", estimator="ptccsd")
+cisd = AFQMC(mycc, estimator="sc_ccsd_ns_ss")  # CISD guide
+```
+
+RCCSD amplitudes require closed-shell restricted walkers. The two spin blocks
+of each matrix are then equal, and each $\det(\cdots)^{1/2}$ is the determinant
+of one spin block. UCCSD amplitudes
+give an unrestricted trial for restricted or unrestricted walkers, with the
+Hamiltonian in the alpha MO basis. The matrices are block diagonal in spin, so
+each $\det(\cdots)^{1/2}$ is the product of the square roots of the
+determinants of the two spin blocks. The beta orbitals `mo_coeff_b` are used as given and need not be
+orthonormal in the alpha basis.
+
+The force bias and local energy do not depend on the branch of a square root,
+but the overlap ratio does. The propagation step continues every root from the
+previous walker. The sign that keeps it continuous is absorbed into the new
+walker by rescaling one occupied column, so the principal-root overlap of a
+stored walker is its continued overlap. An unrestricted SC estimator keeps its
+roots per walker in `PropState.branch`. The mixed-estimator block continues
+them at every propagation step, stochastic reconfiguration copies them with their walkers,
+and `dump_prop_state_npz` and `load_prop_state_npz` save and restore them.
+
+The `compression`, `pair_sampling`, `guide_modes`, and `estimator_modes`
+options apply as for CISD and PT-CCSD. Every kind stores the eigenmodes of the
+same-spin and opposite-spin doubles, the `sc_ss` and `sc_os` records (`sc_uss`
+and `sc_uos` for UCCSD) under `trial/derived`. Eigenvalues are float64 and,
+under mixed precision, modes float32. The combined kinds use the sum of the
+two, as $\mathbf N^{\rm NS} = \mathbf N^{\rm NS}_{ss} + \mathbf N^{\rm NS}_{os}$, so all
+four kinds share one representation at any truncation. With compressed modes
+and sampling enabled, an SC guide that controls the population tunes the
+walker–Cholesky sampler of its block energy, and an SC estimator tunes the
+component sampler that PT-CCSD estimators use. Dense SC trials are measured deterministically. For a guide
+configured through `cisd_workflow`, `n_mode_chunks` applies the modes in that
+many sequential chunks to bound memory. See
+[SC-CCSD kernels](cc_measurements.md#size-consistent-ccsd-kernels).
+
+### All four kinds from one trajectory
+
+`estimator="sc_ccsd_all"` measures the energies of all four overlaps on the
+walkers of one guide. With an SC guide, named or prebuilt, the guide's kind is
+one of the four energies and controls the population, and the guide's own
+local energy is not evaluated unless `measure_guide_energy=True`; the four SC
+guides thus give all sixteen guide and energy combinations. With any other
+guide, `sc_ccsd` controls the population. The
+estimator uses an SC guide's mode records and Cholesky tensors, and its
+doubles work per Cholesky vector is that of one spin-separated estimator. With
+compressed modes and sampling enabled, it tunes one walker–Cholesky pair
+sampler so that every kind meets the tail target.
+
+```python
+from trot import AFQMC
+from trot.meas.sc_all import kind_results
+
+af = AFQMC(mycc, guide="sc_ccsd_ss", estimator="sc_ccsd_all", compression=0.01)
+energy, error = af.kernel()  # the guide's kind, sc_ccsd_ss
+energies = kind_results(af.qmc_result, h0=float(af.job.ham_data.h0))
+```
+
+`kind_results` applies the driver's block cleanup and error analysis (Gamma
+by default) to each kind's own production block energies. `make_estimator(staged, "sc_ccsd_all",
+primary=...)` builds the estimator for a custom guide, with `primary` (default
+`sc_ccsd`) naming the kind whose energy controls the population.
+
 ## Frozen natural orbitals
 
 Trial-only frozen natural orbitals (FNOs) restrict the virtual space used for the
@@ -211,6 +303,7 @@ known retained count. This reuses the original decomposition.
 | CISD doubles modes | `cisd_modes`, `ucisd_modes` (combined spin pair matrix) |
 | Dense Thouless PT estimator | `ptccsd`, `ptuccsd` |
 | Thouless PT modes | `ptccsd_modes`, `ptuccsd_modes` |
+| Size-consistent CCSD, dense and modes | `sc_ccsd`, `sc_uccsd`; shared measurement code in `trot.meas.sc_common`; all four kinds in `trot.meas.sc_all` |
 
 UCISD retains spin-block contractions for cases such as unrestricted or
 generalized walkers, complex inputs, and low-memory local energy. The factorized

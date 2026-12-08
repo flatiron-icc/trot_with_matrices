@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 
 from .. import walkers as wk
-from ..core.ops import MeasOps, TrialOps, k_energy, k_energy_init, k_force_bias
+from ..core.ops import MeasOps, TrialOps, k_energy, k_energy_init, k_force_bias, k_force_bias_roots
 from ..core.system import System
 from ..ham.chol import HamBasis, HamChol
 from ..sharding import shard_prop_state
@@ -100,10 +100,14 @@ def afqmc_step(
     nw = wk.n_walkers(state.walkers)
     fields = jax.random.normal(subkey, (nw, prop_ctx.chol_flat.shape[0]))
 
-    fb_kernel = meas_ops.require_kernel(k_force_bias)
+    overlap_continued = meas_ops.overlap_continued
+    continued = overlap_continued is not None
+    fb_kernel = meas_ops.require_kernel(k_force_bias_roots if continued else k_force_bias)
     force_bias = wk.vmap_chunked(
         fb_kernel, n_chunks=params.n_chunks, in_axes=(0, None, None, None)
     )(state.walkers, ham_data, meas_ctx, trial_data)
+    if continued:
+        force_bias, roots_old = force_bias
     field_shifts = -prop_ctx.sqrt_dt * (1.0j * force_bias - prop_ctx.mf_shifts)
     shifted_fields = fields - field_shifts
 
@@ -113,9 +117,14 @@ def afqmc_step(
         trotter_ops.apply_trotter, n_chunks=params.n_chunks, in_axes=(0, 0, None, None)
     )(state.walkers, shifted_fields, prop_ctx, params.n_exp_terms)
 
-    overlaps_new = wk.vmap_chunked(meas_ops.overlap, n_chunks=params.n_chunks, in_axes=(0, None))(
-        walkers_new, trial_data
-    )
+    if overlap_continued is None:
+        overlaps_new = wk.vmap_chunked(
+            meas_ops.overlap, n_chunks=params.n_chunks, in_axes=(0, None)
+        )(walkers_new, trial_data)
+    else:
+        walkers_new, overlaps_new = wk.vmap_chunked(
+            overlap_continued, n_chunks=params.n_chunks, in_axes=(0, 0, None)
+        )(walkers_new, roots_old, trial_data)
     ratio = overlaps_new / state.overlaps
     exponent = (
         -prop_ctx.sqrt_dt * shift_term

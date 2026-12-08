@@ -274,6 +274,8 @@ k_energy = "energy"
 # Optional equivalent energy implementation used only by AFQMC initialization.
 k_energy_init = "energy_init"
 k_force_bias = "force_bias"
+# (walker, ham, ctx, trial) -> (force_bias, principal roots) for continued overlaps
+k_force_bias_roots = "force_bias_roots"
 d_energy_sampling_noise = "energy_sampling_noise"
 d_energy_head_guard_count = "energy_head_guard_count"
 d_energy_head_guard_weight = "energy_head_guard_weight"
@@ -314,6 +316,14 @@ class MeasOps:
     # optional host-side transition between equilibration and production.
     # Existing measurements leave this unset and retain one context/executable.
     retune_block_energy: BlockEnergyRetuneFn | None = None
+
+    # optional continuation for overlaps with square-root branches:
+    #   (walker_new, roots_old, trial_data) -> (walker_new', overlap_new)
+    # roots_old are the old walker's principal roots, returned with its force
+    # bias by kernels[k_force_bias_roots]. walker_new' represents the same state
+    # as walker_new, rescaled so that ``overlap`` evaluates its branch continued
+    # from the old walker. The step uses it in place of ``overlap``.
+    overlap_continued: Callable[[Any, Any, Any], tuple[Any, jax.Array]] | None = None
 
     def has_kernel(self, name: str) -> bool:
         return name in self.kernels
@@ -380,6 +390,17 @@ class EstimatorOps:
 
     # Optional deterministic, bounded-workspace kernel for block-zero reporting.
     initial_components: MeasKernel | None = None
+
+    # Optional principal square roots (walker, trial_data) -> (n_roots,) of a
+    # multivalued reference overlap. The mixed-estimator block continues them
+    # along every step (PropState.branch) and applies their signs to
+    # ``reference_overlap``, which then returns the principal value.
+    branch_roots: Callable[[Any, Any], jax.Array] | None = None
+    # Optional (walkers, branch) -> walkers passed to ``components`` and
+    # ``block_components`` together with the continued roots. When set, the
+    # roots' signs enter the components and ``reference_overlap`` (which then
+    # contains no roots) is used unchanged.
+    branch_walkers: Callable[[Any, Any], Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.component_names:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, overload
 
 import jax
 import jax.numpy as jnp
@@ -303,6 +303,7 @@ def _sr_indices(weights: jax.Array, zeta: jax.Array | float, n_walkers: int) -> 
     return idx
 
 
+@overload
 def stochastic_reconfiguration(
     w: walkers,
     weights: jax.Array,
@@ -310,7 +311,32 @@ def stochastic_reconfiguration(
     walker_kind: str,
     *,
     data_sharding: NamedSharding | None = None,
-) -> tuple[walkers, jax.Array]:
+    payload: None = None,
+) -> tuple[walkers, jax.Array]: ...
+
+
+@overload
+def stochastic_reconfiguration(
+    w: walkers,
+    weights: jax.Array,
+    zeta: jax.Array | float,
+    walker_kind: str,
+    *,
+    data_sharding: NamedSharding | None = None,
+    payload: Any,
+) -> tuple[walkers, jax.Array, Any]: ...
+
+
+def stochastic_reconfiguration(
+    w: walkers,
+    weights: jax.Array,
+    zeta: jax.Array | float,
+    walker_kind: str,
+    *,
+    data_sharding: NamedSharding | None = None,
+    payload: Any = None,
+) -> tuple[walkers, jax.Array] | tuple[walkers, jax.Array, Any]:
+    """Resample walkers; ``payload`` (per-walker leaves) follows the copies when given."""
     wk = walker_kind.lower()
     n = w[0].shape[0] if wk == "unrestricted" else w.shape[0]
 
@@ -339,7 +365,14 @@ def stochastic_reconfiguration(
 
         weights_new = lax.with_sharding_constraint(weights_new, data_sharding)
 
-    return w_new, weights_new
+    if payload is None:
+        return w_new, weights_new
+    payload_new = jax.tree.map(lambda leaf: leaf[idx], payload)
+    if data_sharding is not None:
+        payload_new = jax.tree.map(
+            lambda leaf: lax.with_sharding_constraint(leaf, data_sharding), payload_new
+        )
+    return w_new, weights_new, payload_new
 
 
 def slice_walkers(walkers: Any, walker_kind: str, norb_keep: int | None) -> Any:

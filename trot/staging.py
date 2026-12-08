@@ -857,10 +857,11 @@ def stage(
         guide:
             Guide to be constructed by the job. A cached HF guide needs only its orbitals.
         guide_modes, estimator_modes:
-            Independent, optional CISD guide and estimator mode selections. Prepared
-            representations share the archive with the connected CC amplitudes.
+            Independent, optional CISD or SC-CCSD guide and estimator mode selections.
+            Prepared representations share the archive with the connected CC amplitudes.
         estimator:
-            Family to factor for estimator_modes ("ptccsd" or "cisd").
+            Estimator whose modes estimator_modes prepares: "ptccsd", "cisd", an SC-CCSD
+            kind, or "sc_ccsd_all".
         compression:
             Common relative discarded-norm tolerance for eligible CC roles. Positive
             values enable tuned pair sampling by default. Zero selects dense amplitudes.
@@ -1060,7 +1061,7 @@ def load(
 
 
 def _load_selected(p, derived_trial_key, *, guide, estimator, persist, **options):
-    from .cisd_workflow import _CcOptions, selected_modes
+    from .cisd_workflow import _CcOptions, role_mode_methods, selected_modes
 
     t_load = _stage_begin(f"loading staged inputs from {p}")
     saved = _saved_cc_options(p)
@@ -1073,11 +1074,14 @@ def _load_selected(p, derived_trial_key, *, guide, estimator, persist, **options
     if guide_modes is not None or estimator_modes is not None:
         selected = selected_modes(p, **selections, persist=persist)
         prepared = {m.cache_key: m for m in selected.values()}
+        # Every CISD, PT-CCSD and SC-CCSD mode record carries the role's orbitals
+        # (and those required for HF), so the raw doubles need not be read.
         if derived_trial_key is None and guide_modes is not None:
-            derived_trial_key = selected["cisd", guide_modes].cache_key
+            method = role_mode_methods(guide, guide=True)[0]
+            derived_trial_key = selected[method, guide_modes].cache_key
         elif derived_trial_key is None and guide == "hf" and estimator_modes is not None:
-            # Both PT and CISD mode records carry the orbitals required for HF.
-            derived_trial_key = selected[estimator, estimator_modes].cache_key
+            method = role_mode_methods(estimator, guide=False)[0]
+            derived_trial_key = selected[method, estimator_modes].cache_key
     staged = _load_h5(p, derived_trial_key=derived_trial_key, prepared_modes=prepared)
     staged = _with_cc_options(staged, policy, persist=persist)
     _stage_end(

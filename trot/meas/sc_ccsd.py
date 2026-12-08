@@ -1,0 +1,622 @@
+"""Force bias and local energy of the restricted SC-CCSD trial.
+
+Notation follows :mod:`trot.trial.sc_ccsd`. For a one-body operator X acting on
+the walker, the draft's ``Y_c(X)`` reduces to ``A_c^{-1} dNt_c[X]`` with
+
+    dNt_c[X] = 1/2 (z_c Lam[X]^T + (K_c Lam[X]) g^T),   Lam[X] = (G X (1 - G))[occ, vir],
+
+symmetrized for the symmetric forms. Its trace is linear in ``Lam[X]``:
+``sum_c tr Y_c(X) = <Lam[X], Z>`` with ``Z = sum_c 1/2 (A_c^{-1} z_c + K_c (A_c^{-T} g))``.
+
+As in the PT-CCSD mode kernels, ``G = C^* R`` and the virtual complement is
+``G[:, vir] - S_v = B P`` with ``B = [C^*, S_v]`` and ``P = [R_v; -I]``
+(``greenp_coeff``). Hence ``Lam[L] = -C_occ Q`` with ``Q = (R L B) P`` and
+``R L B = [lg1^T, R L[:, vir]]``: only the retained virtual rows of each
+Cholesky vector enter beyond the half rotation ``C^H L``. With ``Zt = C_occ^T Z``:
+
+* force bias: ``v_g = 2 lg_g - 2 <Q_g, Zt> = 2 lg_g - 2 L_g : (B (Zt P^T)^T R)``,
+* local energy: ``E = base + sum_g term_g``, where the walker-only base is
+  ``h0 + 2 h1:G - 2 <R h1 B P, Zt>`` and every Cholesky vector contributes
+
+      term_g = 2 lg_g^2 - tr(lg1_g^2) + 2 lg_g t_g + 2 tr(Q_g Zt^T lg1_g^T)
+               + sum_c <K_c Lam_g, A_c^{-T} Lam_g> + t_g^2 / 2 - 2 sum_c tr(y_cg^2),
+
+  with ``t_g = -2 <Q_g, Zt>`` and ``y_cg = A_c^{-1} dNt_c[L_g]``. The one-body
+  ``-1/2 sum_g L_g L_g`` part of ``H_1`` cancels against the ``L G'' L`` term.
+
+The expression equals ``[H acting on the walker inside Omega] / Omega``, so the
+force bias and energy follow from exact first and second derivatives of the
+trial overlap. Pair
+sampling, batching and sharding come from :mod:`trot.meas.sc_common`.
+
+Precision follows the CISD and PT-CCSD mode kernels: half rotations, the
+reference two-body energy and the occupied-space algebra keep input precision;
+the walker's own doubles applications project at the stored mode dtype and
+reconstruct in float64 (as :func:`trot.trial.cisd_modes.mode_apply`); the
+Cholesky products beyond the half rotation and the per-Cholesky doubles
+applications use ``mixed_real_dtype``. Compressed eigenvectors may be stored in
+float32.
+"""
+
+from __future__ import annotations
+
+from functools import partial
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ..core.ops import (
+    EstimatorOps,
+    MeasOps,
+    k_energy,
+    k_energy_init,
+    k_force_bias,
+    k_force_bias_roots,
+)
+from ..core.system import System
+from ..ham.chol import HamChol
+from ..trial.sc_ccsd import (
+    ScTrial,
+    amplitude_matrices,
+    apply_channels,
+    apply_channels_each,
+    occupied_virtual_green,
+    overlap_r,
+    pad_core,
+    reference_half_green,
+)
+from . import sc_all, sc_common
+from .chol_contract import contract_cholesky, contract_half_rotated
+from .chol_setup import transform_cholesky
+from .cisd_modes import CisdModePairSamplingCfg, CisdModePairTuningCfg
+from .pair_sampling import InitialSampling, sampling_for_hamiltonian
+from .ptccsd import combine_first_order_energy
+from .ptccsd_modes import PtccsdModePairSamplingCfg, PtccsdModePairTuningCfg, _energy_gl_batched
+from .sc_common import ScCcsdMeasCfg, ScCtx, get_sc_ccsd_meas_cfg, make_cfg
+
+_SETUP_CHOL_BATCH_SIZE = 256
+
+__all__ = [
+    "ScCcsdMeasCfg",
+    "build_estimator_ctx",
+    "build_meas_ctx",
+    "get_sc_ccsd_meas_cfg",
+    "make_sc_ccsd_estimator_ops",
+    "make_sc_ccsd_meas_ops",
+]
+
+
+class ScCcsdWalker(NamedTuple):
+    """Walker data shared by the overlap derivatives (full precision)."""
+
+    half_green: jax.Array  # R, (o, n)
+    greenp_coeff: jax.Array  # P = [R_v; -I], (o + v, v)
+    g: jax.Array  # G[occ, vir], (o, v)
+    zs: tuple  # z_c = K_c g, (o, v) each
+    a_invs: tuple  # A_c^{-1}, (o, o) each
+    zt: jax.Array  # C_occ^T Z, (o, v)
+
+
+class ScCcsdCommon(NamedTuple):
+    """Per-walker data outside the Cholesky sum, laid out for both samplers."""
+
+    half_green: jax.Array
+    greenp_coeff: jax.Array
+    g: jax.Array
+    zs: tuple
+    a_invs: tuple
+    zt: jax.Array
+    theta: jax.Array  # zero: PT component layout
+    electronic_0_base: jax.Array  # zero: PT component layout
+    h_t_base: jax.Array  # walker-only electronic energy
+    base: jax.Array  # h0 + h_t_base
+
+
+def sc_ccsd_walker(walker: jax.Array, trial: ScTrial) -> ScCcsdWalker:
+    _, half_green = reference_half_green(walker, trial)
+    nocc, nvir = trial.nocc, trial.nvir
+    g = occupied_virtual_green(trial, half_green)
+    greenp_coeff = jnp.vstack(
+        [half_green[:, nocc : nocc + nvir], -jnp.eye(nvir, dtype=half_green.dtype)]
+    )
+    zs, mats = amplitude_matrices(trial, g)
+    a_invs = [jnp.linalg.inv(mat) for mat in mats]
+    core = trial.ncore
+    back = apply_channels_each(trial, [(a_inv.T @ g)[core:] for a_inv in a_invs])
+    z_total = jnp.zeros_like(g)
+    for a_inv, z, kx in zip(a_invs, zs, back):
+        z_total = z_total + 0.5 * (a_inv @ z + pad_core(trial, kx))
+    zt = trial.mo_t.conj()[:nocc].T @ z_total
+    return ScCcsdWalker(half_green, greenp_coeff, g, tuple(zs), tuple(a_invs), zt)
+
+
+def sc_ccsd_chol_terms(
+    common: ScCcsdCommon,
+    chol: jax.Array,
+    rot_chol: jax.Array,
+    cfg: ScCcsdMeasCfg,
+    trial: ScTrial,
+) -> jax.Array:
+    """Return one walker's complex energy term for each supplied Cholesky vector."""
+    nocc, nvir = trial.nocc, trial.nvir
+    mixed_c, mixed_r = cfg.mixed_complex_dtype, cfg.mixed_real_dtype
+    half_green = common.half_green
+    acc = jnp.result_type(half_green, jnp.complex64)
+
+    lg1 = contract_half_rotated(rot_chol, half_green, exchange=True)  # (g, o, o)
+    lg = jnp.trace(lg1, axis1=-2, axis2=-1)
+    e20 = 2.0 * lg * lg - jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
+
+    # Same mixed-precision contraction as PT-CCSD; it reads only the dtypes of cfg.
+    gl_vir = _energy_gl_batched(
+        half_green, chol[:, nocc : nocc + nvir, :], cfg  # pyright: ignore[reportArgumentType]
+    )
+    gl_trial = jnp.concatenate([jnp.swapaxes(lg1, -1, -2).astype(mixed_c), gl_vir], axis=-1)
+    q = jnp.einsum("giq,qa->gia", gl_trial, common.greenp_coeff.astype(mixed_c))
+    zt = common.zt.astype(mixed_c)
+    t = -2.0 * jnp.einsum("gia,ia->g", q, zt)
+    g2 = jnp.einsum("gia,ka,gik->g", q, zt, lg1.astype(mixed_c), optimize="optimal")
+    cocc = trial.mo_t.conj()[:nocc].astype(mixed_c)
+    lam = -jnp.einsum("ij,gja->gia", cocc, q)
+
+    kappas = apply_channels(trial, lam[:, trial.ncore :], real_dtype=mixed_r)
+    g = common.g.astype(mixed_c)
+    symmetric = trial.form == "symmetric"
+    lin = jnp.zeros(lg.shape, dtype=acc)
+    quad = jnp.zeros(lg.shape, dtype=acc)
+    for z, a_inv, kappa in zip(common.zs, common.a_invs, kappas):
+        kappa = pad_core(trial, kappa.astype(mixed_c))
+        a_inv = a_inv.astype(mixed_c)
+        d_n = jnp.einsum("ia,gja->gij", z.astype(mixed_c), lam)
+        d_n = 0.5 * (d_n + jnp.einsum("gia,ja->gij", kappa, g))
+        if symmetric:
+            d_n = 0.5 * (d_n + jnp.swapaxes(d_n, -1, -2))
+        y = jnp.einsum("ij,gjk->gik", a_inv, d_n)
+        quad = quad + jnp.einsum("gik,gki->g", y, y).astype(acc)
+        lin = lin + jnp.einsum("gia,ji,gja->g", kappa, a_inv, lam, optimize="optimal").astype(acc)
+
+    t = t.astype(acc)
+    return (
+        e20.astype(acc)
+        + 2.0 * lg.astype(acc) * t
+        + 2.0 * g2.astype(acc)
+        + lin
+        + 0.5 * t * t
+        - 2.0 * quad
+    )
+
+
+class RestrictedModel:
+    """Restricted SC-CCSD terms for :mod:`trot.meas.sc_common`.
+
+    Stored per-vector tensors: ``(C^H L,)``; the retained virtual rows are
+    read from the Hamiltonian's own Cholesky vectors.
+    """
+
+    @staticmethod
+    def tensors(ham_data: HamChol, trial: ScTrial):
+        left = trial.mo_t.conj().T
+        return (transform_cholesky(ham_data.chol, left=left, batch_size=_SETUP_CHOL_BATCH_SIZE),)
+
+    @staticmethod
+    def extras(ham_data: HamChol, trial: ScTrial):
+        return ()
+
+    @staticmethod
+    def reference_walker(trial: ScTrial) -> jax.Array:
+        return trial.mo_t.astype(jnp.complex128)
+
+    @staticmethod
+    def rows(ham_data: HamChol, ctx: ScCtx, trial: ScTrial, index):
+        return ham_data.chol[index], ctx.tensors[0][index]
+
+    @staticmethod
+    def terms(common: ScCcsdCommon, rows, cfg: ScCcsdMeasCfg, trial: ScTrial) -> jax.Array:
+        return sc_ccsd_chol_terms(common, rows[0], rows[1], cfg, trial)
+
+    @staticmethod
+    def common(walker, ham_data: HamChol, meas_ctx: ScCtx, trial: ScTrial) -> ScCcsdCommon:
+        w = sc_ccsd_walker(walker, trial)
+        nocc, nvir = trial.nocc, trial.nvir
+        reference = trial.mo_t.conj()
+        h1 = ham_data.h1
+        h1_trial = jnp.vstack([reference.T @ h1, h1[nocc : nocc + nvir, :]])
+        one_body = 2.0 * jnp.sum(h1_trial[:nocc] * w.half_green)
+        r_h1_p = (w.half_green @ h1_trial.T) @ w.greenp_coeff
+        h_t_base = one_body - 2.0 * jnp.sum(r_h1_p * w.zt)
+        zero = jnp.zeros_like(h_t_base)
+        return ScCcsdCommon(
+            *w,
+            theta=zero,
+            electronic_0_base=zero,
+            h_t_base=h_t_base,
+            base=ham_data.h0 + h_t_base,
+        )
+
+    @staticmethod
+    def same_reference(trial: ScTrial, other) -> bool:
+        """Whether ``other`` has the same stored tensors (host comparison of ``mo_t``)."""
+        mo_t = getattr(other, "mo_t", None)
+        return (
+            mo_t is not None
+            and mo_t.shape == trial.mo_t.shape
+            and bool(np.array_equal(np.asarray(mo_t), np.asarray(trial.mo_t)))
+        )
+
+    @staticmethod
+    def force_bias(walker, ham_data: HamChol, meas_ctx: ScCtx, trial: ScTrial) -> jax.Array:
+        """``v_g = 2 lg_g - 2 L_g : (B (Zt P^T)^T R)``: the log-derivative of ``Omega``."""
+        w = sc_ccsd_walker(walker, trial)
+        nocc, nvir = trial.nocc, trial.nvir
+        lg = contract_half_rotated(meas_ctx.tensors[0], w.half_green)
+        weights = w.zt @ w.greenp_coeff.T  # (o, o + v)
+        b_wt = trial.mo_t.conj() @ weights[:, :nocc].T  # (n, o)
+        b_wt = b_wt.at[nocc : nocc + nvir].add(weights[:, nocc:].T)
+        rows = trial.reference_rows
+        correction = contract_cholesky(
+            ham_data.chol[:, :rows, :], b_wt[:rows] @ w.half_green, meas_ctx.cfg
+        )
+        return 2.0 * lg - 2.0 * correction.astype(lg.dtype)
+
+
+def build_meas_ctx(
+    ham_data: HamChol,
+    trial_data: ScTrial,
+    cfg: ScCcsdMeasCfg = ScCcsdMeasCfg(),
+    *,
+    energy_sampling: CisdModePairSamplingCfg | None = None,
+):
+    return sc_common.build_guide_ctx(
+        RestrictedModel, ham_data, trial_data, cfg, energy_sampling=energy_sampling
+    )
+
+
+def build_estimator_ctx(
+    ham_data: HamChol,
+    trial_data: ScTrial,
+    cfg: ScCcsdMeasCfg = ScCcsdMeasCfg(),
+    *,
+    component_sampling: PtccsdModePairSamplingCfg | None = None,
+):
+    return sc_common.build_estimator_ctx(
+        RestrictedModel, ham_data, trial_data, cfg, component_sampling=component_sampling
+    )
+
+
+def guide_meas_ops(
+    model,
+    overlap,
+    cfg: ScCcsdMeasCfg,
+    *,
+    energy_sampling=None,
+    energy_tuning: CisdModePairTuningCfg | None = None,
+    overlap_continued=None,
+) -> MeasOps:
+    """Guide measurements of an SC-CCSD model (overlap, force bias, local energy)."""
+    if energy_tuning is not None and energy_sampling is None:
+        raise ValueError("energy_tuning requires an equilibration energy_sampling config.")
+    if energy_tuning is not None and getattr(energy_sampling, "sample_local_walkers", False):
+        raise ValueError("Local walker sampling requires frozen settings (energy_tuning=None).")
+    meas_ops = MeasOps(
+        overlap=overlap,
+        build_meas_ctx=lambda ham_data, trial_data: sc_common.build_guide_ctx(
+            model,
+            ham_data,
+            trial_data,
+            cfg,
+            energy_sampling=sampling_for_hamiltonian(energy_sampling, ham_data),
+        ),
+        kernels={
+            k_force_bias: sc_common.force_bias_kernel,
+            k_energy: sc_common.energy_kernel,
+            k_energy_init: sc_common.initial_energy_kernel,
+            **(
+                {k_force_bias_roots: sc_common.force_bias_roots_kernel}
+                if overlap_continued is not None
+                else {}
+            ),
+        },
+        block_energy=(sc_common.pair_sampled_block_energy if energy_sampling is not None else None),
+        retune_block_energy=(
+            partial(sc_common.retune_pair_sampling, tuning_cfg=energy_tuning)
+            if energy_tuning is not None
+            else None
+        ),
+        overlap_continued=overlap_continued,
+    )
+    object.__setattr__(meas_ops, sc_common.SC_CFG_ATTR, cfg)
+    return meas_ops
+
+
+def estimator_ops(
+    model,
+    reference_overlap,
+    cfg: ScCcsdMeasCfg,
+    *,
+    component_sampling=None,
+    component_tuning: PtccsdModePairTuningCfg | None = None,
+    branch_roots=None,
+) -> EstimatorOps:
+    """SC-CCSD projected estimator in the PT-CCSD component layout ``[0, 0, E - h0]``."""
+    if component_tuning is not None and component_sampling is None:
+        raise ValueError("component_tuning requires an equilibration component_sampling config.")
+    return EstimatorOps(
+        reference_overlap=reference_overlap,
+        components=sc_common.components_kernel,
+        initial_components=sc_common.initial_components_kernel,
+        combine_energy=combine_first_order_energy,
+        component_names=sc_common.SC_CCSD_ESTIMATOR_COMPONENTS,
+        build_estimator_ctx=lambda ham_data, trial_data: sc_common.build_estimator_ctx(
+            model,
+            ham_data,
+            trial_data,
+            cfg,
+            component_sampling=sampling_for_hamiltonian(component_sampling, ham_data),
+        ),
+        build_estimator_ctx_from_guide=lambda ham_data, trial_data, guide_data, guide_ctx: (
+            sc_common.build_estimator_ctx(
+                model,
+                ham_data,
+                trial_data,
+                cfg,
+                component_sampling=sampling_for_hamiltonian(component_sampling, ham_data),
+                guide_data=guide_data,
+                guide_ctx=guide_ctx,
+            )
+        ),
+        block_components=(
+            sc_common.pair_sampled_block_components if component_sampling is not None else None
+        ),
+        retune_block_components=(
+            partial(
+                sc_common.retune_estimator_sampling,
+                tuning_cfg=component_tuning,
+                reference_overlap=reference_overlap,
+                branch_roots=branch_roots,
+            )
+            if component_tuning is not None
+            else None
+        ),
+        use_for_population_control=True,
+        branch_roots=branch_roots,
+    )
+
+
+def make_sc_ccsd_meas_ops(
+    sys: System,
+    memory_mode: str = "high",
+    mixed_precision: bool = True,
+    *,
+    chol_batch_size: int = 64,
+    energy_sampling: InitialSampling[CisdModePairSamplingCfg] | None = None,
+    energy_tuning: CisdModePairTuningCfg | None = None,
+) -> MeasOps:
+    """Guide measurements (overlap, force bias, local energy) for restricted SC-CCSD.
+
+    ``memory_mode="low"`` sums the Cholesky terms in batches of
+    ``chol_batch_size``. ``energy_sampling`` evaluates the block energy with an
+    exact Cholesky head and a sampled walker--Cholesky tail; ``energy_tuning``
+    additionally retunes that sampler after equilibration.
+    """
+    _check_system(sys)
+    return guide_meas_ops(
+        RestrictedModel,
+        overlap_r,
+        make_cfg(memory_mode, mixed_precision, chol_batch_size),
+        energy_sampling=energy_sampling,
+        energy_tuning=energy_tuning,
+    )
+
+
+def make_sc_ccsd_estimator_ops(
+    sys: System,
+    memory_mode: str = "high",
+    mixed_precision: bool = True,
+    *,
+    chol_batch_size: int = 64,
+    component_sampling: InitialSampling[PtccsdModePairSamplingCfg] | None = None,
+    component_tuning: PtccsdModePairTuningCfg | None = None,
+) -> EstimatorOps:
+    """Restricted SC-CCSD projected estimator reweighted from any guide.
+
+    The energy is reported in the PT-CCSD component layout ``[0, 0, E - h0]``,
+    so PT-CCSD component sampling, tuning, local Cholesky sampling, cleanup and
+    error analysis apply unchanged.
+    """
+    _check_system(sys)
+    return estimator_ops(
+        RestrictedModel,
+        overlap_r,
+        make_cfg(memory_mode, mixed_precision, chol_batch_size),
+        component_sampling=component_sampling,
+        component_tuning=component_tuning,
+    )
+
+
+# ---------------------------------------------------------------------------
+# All four kinds from the stored K_ss and K_os (see trot.meas.sc_all)
+# ---------------------------------------------------------------------------
+
+
+class ScAllCommon(NamedTuple):
+    """Walker data of all four kinds; per-kind arrays have a leading kind axis."""
+
+    half_green: jax.Array
+    greenp_coeff: jax.Array
+    g: jax.Array
+    zs: tuple  # (K_ss g, K_os g), every occupied row
+    a_invs: tuple  # A^{-1} of each slot (sc_all.SLOTS)
+    zts: jax.Array  # (n_kinds, o, v): C_occ^T Z_k
+    ratios: jax.Array  # (n_kinds,): Omega_k / det(C^H W)^2
+    h_t_base: jax.Array  # (n_kinds,): walker-only electronic energies
+    base: jax.Array  # h0 + h_t_base
+
+
+def _check_stored_channels(trial: ScTrial) -> None:
+    if not trial.spin_separated:
+        raise ValueError("All-kind SC-CCSD needs a trial storing K_ss and K_os separately.")
+
+
+def reference_overlap_all(walker: jax.Array, trial_data: ScTrial) -> jax.Array:
+    """``O = det(C^H W)^2``: the root-free reference of the all-kind estimator."""
+    det_ref, _ = reference_half_green(walker, trial_data)
+    return det_ref * det_ref
+
+
+def sc_all_walker(walker: jax.Array, trial: ScTrial):
+    """Shared channel products, every slot's ``A^{-1}`` and every kind's ``Zt`` and ratio."""
+    _check_stored_channels(trial)
+    _, half_green = reference_half_green(walker, trial)
+    nocc, nvir, core = trial.nocc, trial.nvir, trial.ncore
+    g = occupied_virtual_green(trial, half_green)
+    greenp_coeff = jnp.vstack(
+        [half_green[:, nocc : nocc + nvir], -jnp.eye(nvir, dtype=half_green.dtype)]
+    )
+    zs = [pad_core(trial, z) for z in apply_channels(trial, g[core:])]
+    eye = jnp.eye(nocc, dtype=jnp.result_type(g, zs[0]))
+    a_invs, dets = [], []
+    for slot in sc_all.SLOTS:
+        twice_n = sc_all.sum_parts(zs, slot.parts) @ g.T
+        if slot.symmetric:
+            twice_n = 0.5 * (twice_n + twice_n.T)
+        mat = eye + twice_n
+        a_invs.append(jnp.linalg.inv(mat))
+        dets.append(jnp.linalg.det(mat))
+    # Z_k = sum over k's slots of 1/2 (A^{-1} z + K (A^{-T} g)): one batched
+    # application of each stored channel to the slots that contain it.
+    xs = [(a_inv.T @ g)[core:] for a_inv in a_invs]
+    members = [[i for i, slot in enumerate(sc_all.SLOTS) if part in slot.parts] for part in (0, 1)]
+    applied = apply_channels_each(trial, [jnp.stack([xs[i] for i in m]) for m in members])
+    back = [jnp.zeros_like(g) for _ in sc_all.SLOTS]
+    for part in (0, 1):
+        for j, i in enumerate(members[part]):
+            back[i] = back[i] + pad_core(trial, applied[part][j])
+    z_kinds = [jnp.zeros_like(g) for _ in range(sc_all.N_KINDS)]
+    for i, slot in enumerate(sc_all.SLOTS):
+        z = sc_all.sum_parts(zs, slot.parts)
+        z_kinds[slot.kind] = z_kinds[slot.kind] + 0.5 * (a_invs[i] @ z + back[i])
+    cocc_t = trial.mo_t.conj()[:nocc].T
+    zts = jnp.stack([cocc_t @ z for z in z_kinds])
+    ratios = jnp.stack([sc_all.kind_products(dets, k) for k in range(sc_all.N_KINDS)])
+    return half_green, greenp_coeff, g, tuple(zs), tuple(a_invs), zts, ratios
+
+
+def sc_all_chol_terms(common: ScAllCommon, chol, rot_chol, cfg: ScCcsdMeasCfg, trial: ScTrial):
+    """One walker's terms of every kind for each supplied vector, shape ``(n, n_kinds)``.
+
+    The kind-independent part and the two channel applications are those of
+    :func:`sc_ccsd_chol_terms`; each slot then adds only occupied-space algebra.
+    """
+    nocc, nvir = trial.nocc, trial.nvir
+    mixed_c, mixed_r = cfg.mixed_complex_dtype, cfg.mixed_real_dtype
+    half_green = common.half_green
+    acc = jnp.result_type(half_green, jnp.complex64)
+
+    lg1 = contract_half_rotated(rot_chol, half_green, exchange=True)  # (g, o, o)
+    lg = jnp.trace(lg1, axis1=-2, axis2=-1)
+    e20 = 2.0 * lg * lg - jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
+    gl_vir = _energy_gl_batched(
+        half_green, chol[:, nocc : nocc + nvir, :], cfg  # pyright: ignore[reportArgumentType]
+    )
+    gl_trial = jnp.concatenate([jnp.swapaxes(lg1, -1, -2).astype(mixed_c), gl_vir], axis=-1)
+    q = jnp.einsum("giq,qa->gia", gl_trial, common.greenp_coeff.astype(mixed_c))
+    zts = common.zts.astype(mixed_c)
+    t = -2.0 * jnp.einsum("gia,kia->gk", q, zts)
+    w = jnp.einsum("gik,gia->gka", lg1.astype(mixed_c), q)
+    g2 = jnp.einsum("gja,kja->gk", w, zts)
+    cocc = trial.mo_t.conj()[:nocc].astype(mixed_c)
+    lam = -jnp.einsum("ij,gja->gia", cocc, q)
+
+    kappas = [
+        pad_core(trial, kappa.astype(mixed_c))
+        for kappa in apply_channels(trial, lam[:, trial.ncore :], real_dtype=mixed_r)
+    ]
+    g = common.g.astype(mixed_c)
+    # Per stored channel: dN (before symmetrization) and M[i, j] = sum_a kappa_ia lam_ja.
+    d_parts = [
+        0.5
+        * (jnp.einsum("ia,gja->gij", z.astype(mixed_c), lam) + jnp.einsum("gia,ja->gij", kappa, g))
+        for z, kappa in zip(common.zs, kappas)
+    ]
+    m_parts = [jnp.einsum("gia,gja->gij", kappa, lam) for kappa in kappas]
+    lin = [jnp.zeros(lg.shape, dtype=acc) for _ in range(sc_all.N_KINDS)]
+    quad = [jnp.zeros(lg.shape, dtype=acc) for _ in range(sc_all.N_KINDS)]
+    for slot, a_inv in zip(sc_all.SLOTS, common.a_invs):
+        a_inv = a_inv.astype(mixed_c)
+        d_n = sc_all.sum_parts(d_parts, slot.parts)
+        if slot.symmetric:
+            d_n = 0.5 * (d_n + jnp.swapaxes(d_n, -1, -2))
+        y = jnp.einsum("ij,gjk->gik", a_inv, d_n)
+        quad[slot.kind] = quad[slot.kind] + jnp.einsum("gik,gki->g", y, y).astype(acc)
+        m = sc_all.sum_parts(m_parts, slot.parts)
+        lin[slot.kind] = lin[slot.kind] + jnp.einsum("ji,gij->g", a_inv, m).astype(acc)
+
+    t = t.astype(acc)
+    lg = lg.astype(acc)[:, None]
+    return (
+        e20.astype(acc)[:, None]
+        + 2.0 * lg * t
+        + 2.0 * g2.astype(acc)
+        + jnp.stack(lin, axis=-1)
+        + 0.5 * t * t
+        - 2.0 * jnp.stack(quad, axis=-1)
+    )
+
+
+class RestrictedAllModel(RestrictedModel):
+    """All four restricted kinds from one trial storing ``K_ss`` and ``K_os``."""
+
+    @staticmethod
+    def terms(common: ScAllCommon, rows, cfg: ScCcsdMeasCfg, trial: ScTrial) -> jax.Array:
+        return sc_all_chol_terms(common, rows[0], rows[1], cfg, trial)
+
+    @staticmethod
+    def common(walker, ham_data: HamChol, meas_ctx: ScCtx, trial: ScTrial) -> ScAllCommon:
+        half_green, greenp_coeff, g, zs, a_invs, zts, ratios = sc_all_walker(walker, trial)
+        nocc, nvir = trial.nocc, trial.nvir
+        reference = trial.mo_t.conj()
+        h1 = ham_data.h1
+        h1_trial = jnp.vstack([reference.T @ h1, h1[nocc : nocc + nvir, :]])
+        one_body = 2.0 * jnp.sum(h1_trial[:nocc] * half_green)
+        r_h1_p = (half_green @ h1_trial.T) @ greenp_coeff
+        h_t_base = one_body - 2.0 * jnp.einsum("ia,kia->k", r_h1_p, zts)
+        return ScAllCommon(
+            half_green, greenp_coeff, g, zs, a_invs, zts, ratios, h_t_base, ham_data.h0 + h_t_base
+        )
+
+
+def make_sc_ccsd_all_estimator_ops(
+    sys: System,
+    memory_mode: str = "high",
+    mixed_precision: bool = True,
+    *,
+    primary: str = "sc_ccsd",
+    chol_batch_size: int = 64,
+    component_sampling: InitialSampling[PtccsdModePairSamplingCfg] | None = None,
+    component_tuning: PtccsdModePairTuningCfg | None = None,
+) -> EstimatorOps:
+    """All four restricted SC-CCSD energies from one estimator (see :mod:`trot.meas.sc_all`).
+
+    The trial must store ``K_ss`` and ``K_os`` (a spin-separated kind). The
+    ``primary`` kind's energy controls the population; normally the guide's kind.
+    """
+    _check_system(sys)
+    return sc_all.all_estimator_ops(
+        RestrictedAllModel,
+        reference_overlap_all,
+        make_cfg(memory_mode, mixed_precision, chol_batch_size),
+        primary=primary,
+        component_sampling=component_sampling,
+        component_tuning=component_tuning,
+    )
+
+
+def _check_system(sys: System) -> None:
+    if sys.walker_kind.lower() != "restricted":
+        raise ValueError(
+            f"SC-CCSD measurements support only restricted walkers, got {sys.walker_kind!r}."
+        )
+    if sys.nup != sys.ndn:
+        raise ValueError("Restricted SC-CCSD requires a closed-shell system (nup == ndn).")

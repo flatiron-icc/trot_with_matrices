@@ -29,8 +29,9 @@ it supports. See [walker initialization](../trot/walkers.py) and the
 ## State, operations, and initialization
 
 - `PropState` is a named tuple of dynamic values, including walker arrays,
-  weights, overlaps, random key, and energy shift. A step returns a new state
-  which JAX carries through `lax.scan`.
+  weights, overlaps, random key, and energy shift. For an estimator whose
+  overlap contains square roots, `branch` holds their continued values per
+  walker. A step returns a new state which JAX carries through `lax.scan`.
 - Hamiltonian and context objects are registered JAX pytrees. Registration
   distinguishes array leaves passed to compiled functions from static metadata
   such as basis or mesh. Passing large arrays as arguments avoids capturing
@@ -121,8 +122,8 @@ The same setting applies to RHF host setup. The default energy path is
 
 ## Local pair sampling
 
-For a pair-sampled CISD guide energy or PT estimator on a single node with a
-model-sharded Hamiltonian, `QmcParams.local_cholesky_sampling=True` installs
+For a pair-sampled CISD or SC-CCSD guide energy, or a PT-CCSD or SC-CCSD
+projected estimator, on a single node with a model-sharded Hamiltonian, `QmcParams.local_cholesky_sampling=True` installs
 the local sampling layout after tuning. This is also the default on combined
 data/model meshes. The sampling decision and the mesh are chosen separately.
 For the underlying head/tail selection, see [pair-sampler tuning](cc_trials.md#how-the-sampler-is-tuned).
@@ -131,8 +132,9 @@ The runtime distributes the exact head and balances tail probabilities across
 devices. Each device samples its locally stored vectors and, on a combined
 mesh, its local walkers. Importance weights account for those conditional
 proposals. Hamiltonian, propagation, guide, and estimator arrays must receive
-the same physical permutation. A mixed PT run uses the PT proposal to choose
-the layout and remaps the guide's own head and probabilities into that order.
+the same physical permutation. A mixed run uses the projected estimator's
+proposal to choose the layout and remaps the guide's own head and
+probabilities into that order.
 Set `local_cholesky_sampling=False` for global sampling. There is also a
 low-level walker-shard sampler for replicated Hamiltonians with frozen sampling
 settings. See the [sampling kernels](../trot/meas/pair_sampling.py) and
@@ -199,6 +201,8 @@ the initial estimate, equilibration, settling, and retained production together,
 use `af.qmc_result.block_energies` and `af.qmc_result.block_weights`.
 For ordinary scalar energies, offline analysis can apply `reject_outliers`. For
 PT, apply the estimator's `combine_energy` to **weighted component means**.
+For `sc_ccsd_all`, `trot.meas.sc_all.kind_energies` gives every kind from the
+same means.
 The per-block proxy energies alone do not reconstruct this nonlinear estimate.
 `guide_energy_label` identifies an independently measured guide energy or
 the population-control shift. The mask belongs to the snapshot and can evolve

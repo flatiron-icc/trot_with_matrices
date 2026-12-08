@@ -12,6 +12,7 @@ from .meas.pair_sampling import with_local_cholesky_sampling
 from .meas.ptccsd_modes import PtccsdThoulessModeMeasCtx
 from .meas.ptuccsd_modes import PtuccsdModeMeasCtx
 from .meas.rhf import RhfMeasCtx
+from .meas.sc_common import ScEstimatorCtx, ScGuideCtx
 from .meas.ucisd import UcisdKMeasCtx, UcisdMeasCtx
 from .meas.ucisd_modes import UcisdModeMeasCtx
 from .meas.uhf import UhfMeasCtx
@@ -29,6 +30,8 @@ _SAMPLED_CONTEXTS = (
     UcisdModeMeasCtx,
     PtccsdThoulessModeMeasCtx,
     PtuccsdModeMeasCtx,
+    ScGuideCtx,
+    ScEstimatorCtx,
 )
 _GUIDE_CONTEXTS = (CisdMeasCtx, UcisdMeasCtx, RhfMeasCtx, UhfMeasCtx)
 
@@ -124,7 +127,9 @@ def _reorder_context(ctx, reorder):
     """Explicit field adapters: never guess axes from coincident array sizes."""
     if ctx is None:
         return None
-    if isinstance(ctx, (UcisdKMeasCtx, UcisdModeMeasCtx, PtuccsdModeMeasCtx)):
+    if isinstance(ctx, (ScGuideCtx, ScEstimatorCtx)):
+        changed = replace(ctx, tensors=tuple(reorder(tensor) for tensor in ctx.tensors))
+    elif isinstance(ctx, (UcisdKMeasCtx, UcisdModeMeasCtx, PtuccsdModeMeasCtx)):
         if isinstance(ctx, PtuccsdModeMeasCtx):
             base = replace(
                 ctx.base,
@@ -163,8 +168,8 @@ def _reorder_context(ctx, reorder):
 
 
 def _install_local_cholesky_sampling(ham_data, prop_ctx, contexts, mesh, eligible, *, runtime=None):
-    # In a mixed run the estimator is last. Prioritize the PT proposal; retain
-    # the guide's own head/probabilities on that same physical permutation.
+    # In a mixed run the estimator is last. Prioritize the projected estimator's
+    # proposal; retain the guide's own head/probabilities on that permutation.
     primary = contexts[eligible[-1]]
     layout = plan_cholesky_layout(
         ham_data.chol.shape[0],

@@ -25,6 +25,9 @@ class PropState(NamedTuple):
     pop_control_ene_shift: jax.Array
     e_estimate: jax.Array
     node_encounters: jax.Array
+    # Continued square roots of a multivalued estimator overlap, one row per
+    # walker (EstimatorOps.branch_roots); None otherwise.
+    branch: Any = None
 
 
 @dataclass(frozen=True)

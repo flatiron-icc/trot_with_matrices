@@ -29,6 +29,7 @@ from .prop.types import PropOps, PropState, QmcParams, QmcParamsBase
 from .runtime_layout import QmcRuntime, RuntimeLayout, make_runtime_layout
 from .trial.builders import Estimator, Guide, _guide_bundle, _mode_options, make_estimator
 from .trial.builders import make_guide as make_guide
+from .trial.sc_ccsd import SC_CCSD_KINDS
 from .staging import StagedInputs, _prepare_stage_modes, _resolve_stage_frozen_arg, load, stage
 
 
@@ -372,6 +373,13 @@ def _assemble_job(
             and sys.walker_kind != "generalized"
         )
         resolved_estimator = "ptccsd" if cc_default else "guide"
+    if (
+        resolved_estimator in SC_CCSD_KINDS
+        and resolved_estimator == guide
+        and estimator_modes == guide_modes
+    ):
+        # The same SC-CCSD trial in both roles: the guide measures its own energy.
+        resolved_estimator = "guide"
 
     same_cisd = (
         resolved_estimator == "cisd"
@@ -392,6 +400,8 @@ def _assemble_job(
             pair_sampling=options.sample,
             walker_kind=sys.walker_kind,
             mixed_precision=mixed_precision,
+            # All four SC-CCSD kinds: the guide's kind controls the population.
+            primary=_sc_primary(guide),
         )
     if projected is not None and measure_guide_energy is not None:
         ops = replace(projected.ops, use_for_population_control=not measure_guide_energy)
@@ -478,6 +488,12 @@ def _assemble_job(
     )
 
 
+def _sc_primary(guide) -> str | None:
+    """The SC-CCSD kind of a named or prebuilt guide, if it is one."""
+    kind = guide.kind if isinstance(guide, Guide) else guide
+    return kind if isinstance(kind, str) and kind in SC_CCSD_KINDS else None
+
+
 def setup(
     obj_or_staged: Union[Any, StagedInputs, str, Path],
     *,
@@ -525,8 +541,10 @@ def setup(
     CCSD/UCCSD defaults to a CISD guide and a PT-CCSD projected energy.
     Use guide="hf" or estimator="cisd" to change either role, or supply
     objects from make_guide() and make_estimator(). estimator="guide" uses
-    the selected guide's local energy. Set measure_guide_energy=True to measure
-    both energies and control the shift with the guide.
+    the selected guide's local energy. The SC-CCSD kinds serve in either role;
+    estimator="sc_ccsd_all" measures all four, controlling the shift with the
+    SC guide's kind (sc_ccsd for any other guide). Set measure_guide_energy=True
+    to measure both energies and control the shift with the guide.
 
     For the compressed, pair-sampled CC workflow use setup(mycc, compression=0.01).
     Set pair_sampling=False to measure deterministically with the same modes.

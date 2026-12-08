@@ -251,6 +251,7 @@ def local_cholesky_tail(
     context_specs_fn,
     n_chunks,
     components=False,
+    n_terms=2,
 ):
     """Unbiased local-tail strata with a fixed total budget across both mesh axes.
 
@@ -262,7 +263,9 @@ def local_cholesky_tail(
     With components=True, pi contains unnormalized complex PT weights and
     terms has two complex components. Sample them jointly, retain their phases,
     and return component sums and half-sample differences. The caller keeps
-    the exact denominator and projects the diagnostic globally.
+    the exact denominator and projects the diagnostic globally. ``n_terms``
+    sets the number of term components; ``pi`` may then also carry one weight
+    per walker and component, shape ``(n_walkers, n_terms)``.
     """
     data = meas_ctx.model_sampling
     if data is None:
@@ -280,7 +283,7 @@ def local_cholesky_tail(
     base_count, rem = divmod(sampling.pair_sample_size, n_strata)
     capacity = base_count + bool(rem)
     dtype = jnp.complex128 if components else jnp.float64
-    result_shape = (2, 2) if components else (2,)
+    result_shape = (2, n_terms) if components else (2,)
 
     def local(common, pi, q, key, arrays, ctx, trial):
         d = lax.axis_index("model")
@@ -297,15 +300,15 @@ def local_cholesky_tail(
             kw, kg = jax.random.split(jax.random.fold_in(key, d))
             iw = _sample_indices(kw, qd, capacity)
             ig = _sample_indices(kg, pd, capacity)
-            walker_batch = math.ceil(pi.size / n_chunks)
+            walker_batch = math.ceil(pi.shape[0] / n_chunks)
             terms = pair_fn(
                 common, iw, ig, h, ctx, trial, n_chunks=math.ceil(capacity / walker_batch)
             )
-            values = (
-                pi[iw, None] * terms / (qd[iw, None] * pd[ig, None])
-                if components
-                else pi[iw] * terms.real / (qd[iw] * pd[ig])
-            )
+            if components:
+                weight = pi[iw] if pi.ndim == 2 else pi[iw, None]
+                values = weight * terms / (qd[iw, None] * pd[ig, None])
+            else:
+                values = pi[iw] * terms.real / (qd[iw] * pd[ig])
             indices = jnp.arange(capacity)
             if components:
                 indices = indices[:, None]

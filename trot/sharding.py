@@ -432,4 +432,9 @@ def shard_prop_state(state: PropState, mesh: Mesh | None) -> PropState:
         pop_control_ene_shift=replicate(state.pop_control_ene_shift, mesh),
         e_estimate=replicate(state.e_estimate, mesh),
         node_encounters=replicate(state.node_encounters, mesh),
+        branch=(
+            None
+            if state.branch is None
+            else tree_util.tree_map(lambda a: shard_first_axis(a, mesh), state.branch)
+        ),
     )

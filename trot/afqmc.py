@@ -24,7 +24,8 @@ from .cisd_workflow import (
     CisdWorkflowConfig,
     _CcOptions,
     PreparedCisdModes,
-    prepare_cisd_modes,
+    prepare_cc_modes,
+    role_mode_methods,
     _store_prepared_modes,
 )
 from .core.system import WalkerKind
@@ -112,7 +113,9 @@ class Afqmc:
     guide, estimator : str or prepared role, optional
         Standard CCSD/UCCSD uses a CISD guide and a projected PT-CCSD energy.
         Select e.g. guide="hf", estimator="cisd", or use estimator="guide" for
-        the guide's own local energy. Both roles can also be built separately.
+        the guide's own local energy. The SC-CCSD kinds ("sc_ccsd", "sc_ccsd_ns",
+        "sc_ccsd_ss", "sc_ccsd_ns_ss") serve in either role, and estimator=
+        "sc_ccsd_all" measures all four. Both roles can also be built separately.
     measure_guide_energy : bool, optional
         Measure the guide energy each block and use it for the population shift.
         Built-in projected estimators default to using their own block energy.
@@ -235,9 +238,15 @@ class Afqmc:
     def _resolve_meas_cfg(self, job: Job) -> object | None:
         from .meas.cisd import get_cisd_meas_cfg
         from .meas.rhf import get_rhf_meas_cfg
+        from .meas.sc_ccsd import get_sc_ccsd_meas_cfg
         from .meas.ucisd import get_ucisd_k_meas_cfg
 
-        for getter in (get_cisd_meas_cfg, get_ucisd_k_meas_cfg, get_rhf_meas_cfg):
+        for getter in (
+            get_cisd_meas_cfg,
+            get_ucisd_k_meas_cfg,
+            get_rhf_meas_cfg,
+            get_sc_ccsd_meas_cfg,
+        ):
             cfg = getter(job.meas_ops)
             if cfg is not None:
                 return cfg
@@ -295,11 +304,13 @@ class Afqmc:
         if tolerance is not None and self.setup_fn is setup_job:
             print(f" compression     = {tolerance:g}")
         selections = self._mode_selections(job.staged)
-        for role, family, selection in (
-            ("guide", "cisd", selections["guide_modes"]),
+        for role, kind, selection in (
+            ("guide", selections["guide"], selections["guide_modes"]),
             ("estimator", selections["estimator"], selections["estimator_modes"]),
         ):
-            if selection is not None:
+            if selection is None:
+                continue
+            for family in role_mode_methods(kind, guide=role == "guide"):
                 key = selection.cache_key(job.staged.trial.kind, family)
                 metadata = job.staged.prepared_modes[key].metadata
                 print(
@@ -444,7 +455,10 @@ class Afqmc:
         *,
         overwrite: bool = False,
     ) -> PreparedCisdModes:
-        """Build and cache the configured CISD modes on the current host.
+        """Build and cache the configured guide modes on the current host.
+
+        A CISD guide has one record. An SC-CCSD guide has the same-spin and
+        opposite-spin records; both are written and the same-spin one is returned.
 
         The raw staged amplitudes remain canonical in ``trial/data`` and the
         derived modes are added below ``trial/derived`` in the same HDF5 file.
@@ -456,40 +470,50 @@ class Afqmc:
         source = self._staged or self._obj
         if self._staged is None and self.cache is not None and self.cache.exists():
             source = self.cache
-        modes = self._mode_selections(source)["guide_modes"]
+        selections = self._mode_selections(source)
+        modes = selections["guide_modes"]
         if modes is None:
-            raise ValueError("prepare_cisd_trial_cache requires a CISD guide mode selection.")
+            raise ValueError("prepare_cisd_trial_cache requires a guide mode selection.")
+        methods = role_mode_methods(selections["guide"], guide=True)
         cache_path = Path(path).expanduser().resolve() if path is not None else self.cache
         if cache_path is None:
             raise ValueError(
                 "prepare_cisd_trial_cache requires a path argument or Afqmc(cache=...)."
             )
 
-        if cache_path.exists():
-            prepared = prepare_cisd_modes(
-                cache_path,
-                modes,
-                overwrite=overwrite,
-                verbose=self.verbose,
-            )
-        else:
-            staged = self.stage()
-            prepared = prepare_cisd_modes(
-                staged,
-                modes,
-                cache=cache_path,
-                overwrite=overwrite,
-                verbose=self.verbose,
-            )
+        # An SC-CCSD guide has one record per channel family; return the first.
+        records = []
+        for method in methods:
+            if cache_path.exists():
+                records.append(
+                    prepare_cc_modes(
+                        cache_path,
+                        modes,
+                        method=method,
+                        overwrite=overwrite,
+                        verbose=self.verbose,
+                    )
+                )
+            else:
+                records.append(
+                    prepare_cc_modes(
+                        self.stage(),
+                        modes,
+                        method=method,
+                        cache=cache_path,
+                        overwrite=overwrite,
+                        verbose=self.verbose,
+                    )
+                )
 
         if self.cache == cache_path and self._staged is not None:
             self._staged = dataclasses.replace(
                 self._staged,
-                prepared_modes={**self._staged.prepared_modes, prepared.cache_key: prepared},
+                prepared_modes={**self._staged.prepared_modes, **{p.cache_key: p for p in records}},
             )
             self._cache_key = self._key()
             self._job = None
-        return prepared
+        return records[0]
 
     # def load_staged(self, path: Union[str, Path]): -> StagedInputs:
     #    """Load staged inputs from a cache file and attach them to this object."""

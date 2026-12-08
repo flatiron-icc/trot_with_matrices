@@ -64,14 +64,46 @@ class CcModeConfig:
             )
         if method == "ptccsd":
             kind = "ptccsd" if kind == "cisd" else "ptuccsd"
+        elif method in _SC_FAMILIES:
+            kind = method if kind == "cisd" else method.replace("sc_", "sc_u")
         elif method != "cisd":
-            raise ValueError(f"Mode compression is available for cisd and ptccsd, got {method!r}.")
+            raise ValueError(
+                f"Mode compression is available for cisd, ptccsd and SC-CCSD, got {method!r}."
+            )
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(f"{kind}:{payload}".encode()).hexdigest()[:16]
         return f"{kind}_modes_{digest}"
 
 
 CisdModeConfig = CcModeConfig  # Original CISD workflow API.
+
+# Archive families of the SC-CCSD same- and opposite-spin doubles. Every
+# SC-CCSD kind stores both; the combined kinds apply their sum.
+_SC_FAMILIES = ("sc_ss", "sc_os")
+
+
+def _sc_kinds() -> tuple[str, ...]:
+    from .trial.sc_ccsd import SC_CCSD_KINDS
+
+    return SC_CCSD_KINDS
+
+
+def _sc_estimator_kinds() -> tuple[str, ...]:
+    """SC-CCSD estimator kinds: any single kind, or all four from one estimator."""
+    from .meas.sc_all import SC_CCSD_ALL
+
+    return (*_sc_kinds(), SC_CCSD_ALL)
+
+
+def role_mode_methods(kind: str | None, *, guide: bool) -> tuple[str, ...]:
+    """Archive mode families used by a guide or estimator of this kind."""
+    if kind in _sc_estimator_kinds():
+        from .trial.sc_ccsd import SC_CCSD_MODE_FAMILIES
+
+        return SC_CCSD_MODE_FAMILIES
+    if guide:
+        return ("cisd",)
+    return (cast(str, kind),)
 
 
 class _ModeSelections(TypedDict):
@@ -107,10 +139,14 @@ class _CcOptions:
         guide_modes=None,
         estimator_modes=None,
     ):
-        if guide_modes is not None and guide not in (None, "cisd", "ucisd"):
-            raise ValueError("guide_modes requires a named CISD guide.")
-        if estimator_modes is not None and estimator not in ("cisd", "ptccsd"):
-            raise ValueError("estimator_modes requires a named cisd or ptccsd estimator.")
+        if guide_modes is not None and guide not in (None, "cisd", "ucisd", *_sc_kinds()):
+            raise ValueError("guide_modes requires a named CISD or SC-CCSD guide.")
+        if estimator_modes is not None and estimator not in (
+            "cisd",
+            "ptccsd",
+            *_sc_estimator_kinds(),
+        ):
+            raise ValueError("estimator_modes requires a cisd, ptccsd or SC-CCSD estimator.")
         saved = saved or {}
         if compression is None:
             compression = saved.get("compression")
@@ -144,10 +180,16 @@ class _CcOptions:
             common = CcModeConfig(discarded_norm_target=self.compression or 0.0)
         return _ModeSelections(
             guide=guide,
-            guide_modes=(self.guide_modes or common) if guide in (None, "cisd", "ucisd") else None,
+            guide_modes=(
+                (self.guide_modes or common)
+                if guide in (None, "cisd", "ucisd", *_sc_kinds())
+                else None
+            ),
             estimator=estimator,
             estimator_modes=(
-                (self.estimator_modes or common) if estimator in ("ptccsd", "cisd") else None
+                (self.estimator_modes or common)
+                if estimator in ("ptccsd", "cisd", *_sc_estimator_kinds())
+                else None
             ),
         )
 
@@ -297,7 +339,9 @@ def _prepare_from_trial(
         )
     cache_key = config.cache_key(kind, method)
     started = time.perf_counter()
-    connected = method == "ptccsd"
+    connected = method in ("ptccsd", *_SC_FAMILIES)
+    if method in _SC_FAMILIES and trial.source_kind != "cc":
+        raise ValueError(f"{method!r} modes need a CCSD amplitude source.")
     raw = connected_amplitudes(trial) if connected else trial.data
     prefix = "t" if connected else "ci"
     options = dict(asdict(config), verbose=verbose)
@@ -305,20 +349,29 @@ def _prepare_from_trial(
         from .trial.cisd_modes import factorize_cisd_k_modes
 
         singles = raw[prefix + "1"]
-        factorization = factorize_cisd_k_modes(raw[prefix + "2"], **options)
+        if method in _SC_FAMILIES:
+            from .trial.sc_ccsd import factorize_sc_ccsd_modes
+
+            factorization = factorize_sc_ccsd_modes(raw["t2"], method, **options)
+        else:
+            factorization = factorize_cisd_k_modes(raw[prefix + "2"], **options)
         data = {
             prefix + "1": np.asarray(singles),
             "nocc_t_core": np.asarray(raw.get("nocc_t_core", 0), dtype=np.int64),
             "nvir_t_outer": np.asarray(raw.get("nvir_t_outer", 0), dtype=np.int64),
         }
         metadata: dict[str, Any] = {"pair_dimension": int(np.size(singles))}
-        representation = "ptccsd_modes" if connected else "cisd_modes"
+        representation = f"{method}_modes"
     else:
         from .trial.ucisd_modes import factorize_ucisd_k_modes
 
-        factorization = factorize_ucisd_k_modes(
-            *(raw[prefix + "2" + block] for block in ("aa", "ab", "bb")), **options
-        )
+        blocks = tuple(raw[prefix + "2" + block] for block in ("aa", "ab", "bb"))
+        if method in _SC_FAMILIES:
+            from .trial.sc_uccsd import factorize_sc_uccsd_modes
+
+            factorization = factorize_sc_uccsd_modes(*blocks, family=method, **options)
+        else:
+            factorization = factorize_ucisd_k_modes(*blocks, **options)
         data = {key: np.asarray(raw[key]) for key in ("mo_coeff_a", "mo_coeff_b")}
         for spin in ("a", "b"):
             data[("t1" if connected else "c1") + spin] = np.asarray(raw[prefix + "1" + spin])
@@ -326,7 +379,10 @@ def _prepare_from_trial(
             "pair_dimensions": list(factorization.pair_dims),
             "combined_pair_dimension": factorization.combined_dim,
         }
-        representation = "ptuccsd_modes" if connected else "ucisd_modes"
+        if method in _SC_FAMILIES:
+            representation = f"{method.replace('sc_', 'sc_u')}_modes"  # matches the cache key
+        else:
+            representation = "ptuccsd_modes" if connected else "ucisd_modes"
     data.update(
         eigenvalues=np.asarray(factorization.eigenvalues), modes=np.asarray(factorization.modes)
     )
@@ -530,14 +586,11 @@ def prepare_cisd_modes(staged_or_path, config, *, cache=None, overwrite=False, v
 def selected_modes(
     source, guide_modes, estimator_modes, estimator, *, guide=None, persist=True, verbose=False
 ):
-    if guide_modes is not None and guide not in (None, "cisd", "ucisd"):
-        raise ValueError("Guide mode compression requires a CISD guide.")
-    return _prepare_selections(
-        source,
-        [("cisd", guide_modes), (estimator, estimator_modes)],
-        persist=persist,
-        verbose=verbose,
-    )
+    if guide_modes is not None and guide not in (None, "cisd", "ucisd", *_sc_kinds()):
+        raise ValueError("Guide mode compression requires a CISD or SC-CCSD guide.")
+    selections = [(m, guide_modes) for m in role_mode_methods(guide, guide=True)]
+    selections += [(m, estimator_modes) for m in role_mode_methods(estimator, guide=False)]
+    return _prepare_selections(source, selections, persist=persist, verbose=verbose)
 
 
 def cached_representation_key(
@@ -567,9 +620,11 @@ def _make_pair_sampling_configs(
         walker_guide_policy="head_rms",
         walker_guide_weight_mix=config.walker_guide_weight_mix,
     )
-    if trial_kind in ("cisd", "ucisd"):
+    if trial_kind in ("cisd", "ucisd", "sc_ccsd"):
         common["guard_head_deviations"] = True
-    if trial_kind == "cisd":
+    # The SC-CCSD guide energy uses the CISD-mode block-energy policy; its
+    # projected estimator uses the PT-CCSD component policy ("ptccsd").
+    if trial_kind in ("cisd", "sc_ccsd"):
         from .meas.cisd_modes import (
             CisdModePairSamplingCfg as Sampling,
             CisdModePairTuningCfg as Tuning,

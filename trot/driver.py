@@ -1477,6 +1477,14 @@ def run_mixed_estimator_qmc(
             meas_ctx=guide_meas_ctx,
             mesh=mesh,
         )
+    branch_roots = getattr(estimator_ops, "branch_roots", None)
+    if branch_roots is not None and state.branch is None:
+        # The initial walkers define the principal branch of the estimator roots.
+        state = state._replace(
+            branch=wk.vmap_chunked(branch_roots, n_chunks=params.n_chunks, in_axes=(0, None))(
+                state.walkers, estimator_data
+            )
+        )
 
     def prepare_sampling():
         nonlocal ham_data, guide_prop_ctx, guide_meas_ctx, estimator_ctx

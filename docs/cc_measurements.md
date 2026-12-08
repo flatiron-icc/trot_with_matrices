@@ -1,7 +1,7 @@
 # Coupled-cluster measurement kernels
 
-CISD and PT-CCSD measurements repeatedly contract a walker's Green function
-with the two-body Cholesky vectors. The choice of dense doubles or retained
+CISD, PT-CCSD, and SC-CCSD measurements repeatedly contract a walker's Green
+function with the two-body Cholesky vectors. The choice of dense doubles or retained
 modes determines which contractions are available. The memory settings
 determine how many vectors or occupied–virtual pairs are handled at once.
 For choosing these representations in the public API, see
@@ -136,3 +136,79 @@ Green–Cholesky products between the connected energy terms. The combined
 mode application couples alpha and beta amplitudes. Full orbital-square
 corrections are unnecessary, even though the walkers and Hamiltonian span the
 full orbital space. See [the unrestricted mode estimator](../trot/meas/ptuccsd_modes.py).
+
+## Size-consistent CCSD kernels
+
+The restricted and unrestricted SC-CCSD models share one measurement module.
+For each kind the local energy is
+
+$$
+E_0 + \mathrm{Tr}[\mathbf Y(\hat H)]
++ \tfrac12 \sum_\gamma \Big( \big(\mathrm{Tr}[\mathbf Y(\hat L_\gamma)]\big)^2
+- 2\,\mathrm{Tr}\big[\mathbf Y(\hat L_\gamma)^2\big] \Big),
+$$
+
+with the spin-separated kinds summing $\mathbf Y_{ss}$ and $\mathbf Y_{os}$
+inside the first two traces and squaring each in the last. The kernels write
+it as a walker-only part plus one term per Cholesky vector. With
+`memory_mode="low"` the terms are summed in groups of `chol_batch_size`
+(default 64), and on a model mesh over local shards. The guide's
+walker–Cholesky pair sampler and the estimator's PT component sampler draw
+from the same terms. The estimator reports its energy in the PT component
+layout, with the first two components zero, so the PT sampler, cleanup and
+error analysis apply unchanged. See [the shared kernels](../trot/meas/sc_common.py).
+
+As for the PT-CCSD modes above, the walker enters through the half Green
+function $H$ in the basis $B = [C^*, S_v]$. Beyond the occupied half rotation
+$C^\dagger L_\gamma$, only the retained virtual rows of $L_\gamma$ enter. The force
+bias $v_\gamma = v^0_\gamma + \mathrm{Tr}[\mathbf Y(\hat L_\gamma)]$ is linear in
+$L_\gamma$; its walker-dependent factors are collected into one matrix and
+contracted with the Cholesky vectors once, as for PT. The energy term of a
+vector applies the doubles to the occupied–virtual block of
+$G L_\gamma (1 - G)$, with $G = C^*H$ the transition Green function between the
+walker and $|\Phi'\rangle$. With retained modes
+each vector is projected onto the modes and reconstructed from them; the PT
+estimator only projects. The mode axis is scanned in `n_mode_chunks` pieces
+when requested. See [the restricted model](../trot/meas/sc_ccsd.py).
+
+The unrestricted model evaluates the same quantities per spin in the alpha
+basis, with that spin's $C$ and $B$; the opposite-spin doubles couple the two
+spins. When the two spins' trial rows exceed the orbital count,
+the force-bias contributions are summed into one alpha-basis matrix and
+contracted once, as in the PT-UCCSD spin sum. Otherwise each spin contracts
+only its own rows. The `force_bias_roots` kernel also returns the walker's
+principal square roots for `MeasOps.overlap_continued`, and
+`EstimatorOps.branch_roots` gives the block scanner those of a projected
+estimator. See [the unrestricted model](../trot/meas/sc_uccsd.py).
+
+Precision follows the CISD and PT-CCSD mode kernels. Half rotations, the
+reference two-body energy, and the occupied-space algebra keep input
+precision. A walker's own doubles applications project onto the modes at their
+stored dtype (float32 under mixed precision) and reconstruct in float64, as
+`trot.trial.cisd_modes.mode_apply`; this covers the overlaps, the guide's
+continued roots, and the restricted force bias, energy and estimator. The
+unrestricted force bias, energy and estimator, including the four-kind
+estimator's continued roots, apply them entirely in the mixed real dtype, as
+the UCISD and PT-UCCSD kernels do. The Cholesky products beyond the half
+rotation and the per-vector doubles applications use the mixed real dtype. A projected SC estimator reuses the guide's per-vector tensors when both
+are SC trials built from the same orbitals. Otherwise it transforms its own.
+
+### All four kinds
+
+The four kinds are assembled from the asymmetric spin parts
+$\mathbf N^{\rm NS}_{ss}$ and $\mathbf N^{\rm NS}_{os}$ and, per Cholesky vector,
+$\mathbf W^{\rm NS}_{ss}(\hat L_\gamma)$ and $\mathbf W^{\rm NS}_{os}(\hat L_\gamma)$: the
+combined kinds use their sums and the symmetric kinds their symmetric parts.
+The doubles are therefore applied once per vector for each spin part, and
+each of the six matrices of the four kinds adds a product with its own
+$(\langle\phi|\Phi'\rangle\mathbf I + 2\mathbf N)^{-1}$ and two traces. The
+estimator reweights to $\langle\phi|\Phi'\rangle$ and reports, for each overlap
+$\Omega$, the ratio $\Omega/\langle\phi|\Phi'\rangle$ and the same ratio times
+that kind's $\langle E\rangle$ without the Hamiltonian's constant; their block
+averages give the kind's energy. A walker whose ratio or energy is not finite
+for one kind drops out of that kind only. Unrestricted square roots are
+continued per walker and reach the components with the walkers through
+`EstimatorOps.branch_walkers`. Pair sampling draws each walker–Cholesky pair
+once for all kinds, and tuning bounds every kind's tail variance with the
+largest per-vector second moment among the kinds.
+See [the four-kind estimator](../trot/meas/sc_all.py).
