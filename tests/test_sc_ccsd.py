@@ -1077,10 +1077,17 @@ def test_staged_run_measures_six_energies(water_ccsd, guide, tmp_path):
 
     path = tmp_path / "water.h5"
     stage(water_ccsd, cache=path, guide=guide, estimator=sc_all.SC_CCSD_ALL, compression=0.05)
-    options = dict(compression=0.05, mixed_precision=False)
-    guide_role = make_guide(path, guide, pair_sampling=False, **options)
+    guide_role = make_guide(
+        path, guide, compression=0.05, pair_sampling=False, mixed_precision=False
+    )
     estimator = make_estimator(
-        path, sc_all.SC_CCSD_ALL, pair_sampling=True, primary=guide, cisd=True, **options
+        path,
+        sc_all.SC_CCSD_ALL,
+        compression=0.05,
+        pair_sampling=True,
+        mixed_precision=False,
+        primary=guide,
+        cisd=True,
     )
     assert isinstance(estimator.data, sc_all.ScAllCisdTrial)
     assert estimator.ops.component_names == sc_all.component_names(cisd=True)

@@ -814,9 +814,7 @@ def test_all_kind_unrestricted_pair_sampler_is_unbiased():
         walker_guide_policy="head_rms",
     )
     _, numerator = sampled(sampling, jax.random.split(jax.random.PRNGKey(2), 400))
-    # Every ratio and PT2CCSD's theta are walker-only, hence exact.
-    n_pairs = (numerator.shape[1] - len(sc_all.PT_COLUMNS) - 1) // 2
-    exact = {2 * k for k in range(n_pairs)} | {2 * n_pairs, 2 * n_pairs + 1}
+    exact = _walker_only_components(numerator.shape[1])
     for column in range(numerator.shape[1]):
         for part in (np.real, np.imag):
             values = part(np.asarray(numerator[:, column]))
@@ -990,43 +988,14 @@ def test_all_kind_estimator_measures_unrestricted_pt2ccsd(walker_kind):
         assert jnp.allclose(values[first + 1 :], expected, rtol=1e-10, atol=1e-10)
 
 
-def _ucisd_trial(data, sys):
-    """The UCISD mode trial of the same amplitudes: ``c1 = t1``, ``c2 = t2 + t1 t1``."""
-    from trot.trial.ucisd_modes import factorize_ucisd_k_modes, make_ucisd_mode_trial_data
-
+def _ucisd_record(data, sys):
+    """UCISD coefficients of the same amplitudes: ``c1 = t1``, ``c2 = t2 + t1 t1``."""
     t1a, t1b = data["t1a"], data["t1b"]
 
     def same(t1):
         return np.einsum("ia,jb->iajb", t1, t1) - np.einsum("ib,ja->iajb", t1, t1)
 
-    modes = factorize_ucisd_k_modes(
-        data["t2aa"] + same(t1a),
-        data["t2ab"] + np.einsum("ia,jb->iajb", t1a, t1b),
-        data["t2bb"] + same(t1b),
-        threshold=0.0,
-        solver="dense",
-    )
-    record = {
-        "mo_coeff_a": np.eye(sys.norb),
-        "mo_coeff_b": data["mo_coeff_b"],
-        "c1a": t1a,
-        "c1b": t1b,
-        "eigenvalues": modes.eigenvalues,
-        "modes": modes.modes,
-    }
-    return make_ucisd_mode_trial_data(record, sys, mixed_precision=False)
-
-
-def _ucisd_dense_trial(data, sys):
-    """The dense (K) UCISD trial of the same amplitudes, as built without compression."""
-    from trot.trial.ucisd import make_ucisd_k_trial_data
-
-    t1a, t1b = data["t1a"], data["t1b"]
-
-    def same(t1):
-        return np.einsum("ia,jb->iajb", t1, t1) - np.einsum("ib,ja->iajb", t1, t1)
-
-    record = {
+    return {
         "mo_coeff_a": np.eye(sys.norb),
         "mo_coeff_b": data["mo_coeff_b"],
         "c1a": t1a,
@@ -1035,7 +1004,30 @@ def _ucisd_dense_trial(data, sys):
         "ci2ab": data["t2ab"] + np.einsum("ia,jb->iajb", t1a, t1b),
         "ci2bb": data["t2bb"] + same(t1b),
     }
-    return make_ucisd_k_trial_data(record, sys)
+
+
+def _ucisd_trial(data, sys):
+    """The UCISD mode trial (every mode kept) of the same amplitudes."""
+    from trot.trial.ucisd_modes import factorize_ucisd_k_modes, make_ucisd_mode_trial_data
+
+    record = _ucisd_record(data, sys)
+    ci2 = [record.pop(name) for name in ("ci2aa", "ci2ab", "ci2bb")]
+    modes = factorize_ucisd_k_modes(*ci2, threshold=0.0, solver="dense")
+    record.update(eigenvalues=modes.eigenvalues, modes=modes.modes)
+    return make_ucisd_mode_trial_data(record, sys, mixed_precision=False)
+
+
+def _ucisd_dense_trial(data, sys):
+    """The dense (K) UCISD trial of the same amplitudes, as built without compression."""
+    from trot.trial.ucisd import make_ucisd_k_trial_data
+
+    return make_ucisd_k_trial_data(_ucisd_record(data, sys), sys)
+
+
+def _walker_only_components(n_components):
+    """Indices of the components without Cholesky terms: every ratio, and PT2CCSD's theta."""
+    n_pairs = (n_components - len(sc_all.PT_COLUMNS) - 1) // 2
+    return {2 * k for k in range(n_pairs)} | {2 * n_pairs, 2 * n_pairs + 1}
 
 
 def _all_kind_ucisd_inputs(representation="modes"):
@@ -1133,8 +1125,7 @@ def test_all_kind_ucisd_pair_sampler_is_unbiased():
         walker_guide_policy="head_rms",
     )
     _, numerator = sampled(sampling, jax.random.split(jax.random.PRNGKey(2), 400))
-    n_pairs = (numerator.shape[1] - len(sc_all.PT_COLUMNS) - 1) // 2
-    exact = {2 * k for k in range(n_pairs)} | {2 * n_pairs, 2 * n_pairs + 1}
+    exact = _walker_only_components(numerator.shape[1])
     for column in range(numerator.shape[1]):
         for part in (np.real, np.imag):
             values = part(np.asarray(numerator[:, column]))
@@ -1156,10 +1147,17 @@ def test_staged_run_measures_six_energies(oh_uccsd, guide, tmp_path):
 
     path = tmp_path / "oh.h5"
     stage(oh_uccsd, cache=path, guide=guide, estimator=sc_all.SC_CCSD_ALL, compression=0.05)
-    options = dict(compression=0.05, mixed_precision=False)
-    guide_role = make_guide(path, guide, pair_sampling=False, **options)
+    guide_role = make_guide(
+        path, guide, compression=0.05, pair_sampling=False, mixed_precision=False
+    )
     estimator = make_estimator(
-        path, sc_all.SC_CCSD_ALL, pair_sampling=True, primary=guide, cisd=True, **options
+        path,
+        sc_all.SC_CCSD_ALL,
+        compression=0.05,
+        pair_sampling=True,
+        mixed_precision=False,
+        primary=guide,
+        cisd=True,
     )
     assert isinstance(estimator.data, sc_all.ScAllCisdTrial)
     assert estimator.ops.component_names == sc_all.component_names(cisd=True)

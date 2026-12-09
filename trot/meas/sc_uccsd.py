@@ -415,7 +415,9 @@ def guide_branch(estimator_data: ScUTrial, guide_data):
     pairs = []
     for name in ("modes", "eigenvalues") if mode_trial else ("taa", "tab", "tbb"):
         mine, theirs = getattr(estimator_data, name), getattr(guide_data, name)
-        pairs += list(zip(mine, theirs)) if mode_trial else [(mine, theirs)]
+        if mode_trial and len(mine) != len(theirs):
+            return None
+        pairs += list(zip(mine, theirs, strict=True)) if mode_trial else [(mine, theirs)]
     for a, b in pairs:
         if a.dtype != b.dtype or not np.array_equal(np.asarray(a), np.asarray(b)):
             return None
@@ -588,11 +590,18 @@ class ScUccsdAllCisdCommon(NamedTuple):
     base: jax.Array
 
 
-def _ucisd_ctx(h1_b, chol_b, lci1_a, lci1_b, n_occ: tuple[int, int], cfg: ScCcsdMeasCfg):
-    """The fields of a UCISD context that its energy functions read."""
+def _ucisd_ctx(
+    chol_b, lci1_a, lci1_b, n_occ: tuple[int, int], cfg: ScCcsdMeasCfg, *, h1_b=None, chol_a=None
+):
+    """The fields of a UCISD context that its energy functions read.
+
+    The walker part reads ``h1_b``; the per-vector terms read the Cholesky rows
+    (``chol_a`` in the alpha basis gives ``rot_chol_a``).
+    """
     base = SimpleNamespace(
         h1_b=h1_b,
         chol_b=chol_b,
+        rot_chol_a=None if chol_a is None else chol_a[:, : n_occ[0], :],
         rot_chol_b=chol_b[:, : n_occ[1], :],
         lci1_a=lci1_a,
         lci1_b=lci1_b,
@@ -629,17 +638,15 @@ class UnrestrictedAllCisdModel(UnrestrictedAllModel):
     base_model = UnrestrictedAllModel
 
     @staticmethod
-    def _ucisd(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
-        return build_ucisd_ctx(ham_data, trial.cisd, UcisdMeasCfg(memory_mode="high"))
-
-    @staticmethod
     def added_tensors(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
-        ctx = UnrestrictedAllCisdModel._ucisd(ham_data, trial)
+        ctx = build_ucisd_ctx(ham_data, trial.cisd, UcisdMeasCfg(memory_mode="high"))
         return ctx.chol_b, ctx.lci1_a, ctx.lci1_b
 
     @staticmethod
     def added_extras(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
-        return (UnrestrictedAllCisdModel._ucisd(ham_data, trial).h1_b,)
+        # h1 in the beta basis, as trot.meas.ucisd.build_meas_ctx.
+        c_b = trial.cisd.mo_coeff_b
+        return (0.5 * (c_b.conj().T @ (ham_data.h1 + ham_data.h1.T) @ c_b),)
 
     @staticmethod
     def tensors(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
@@ -677,7 +684,9 @@ class UnrestrictedAllCisdModel(UnrestrictedAllModel):
         if isinstance(plain, (tuple, list)):
             raise TypeError("The UCISD column of the all-kind estimator takes restricted walkers.")
         chol_b, lci1_a, lci1_b = meas_ctx.tensors[3:]
-        ctx = _ucisd_ctx(meas_ctx.extras[2], chol_b, lci1_a, lci1_b, trial.cisd.nocc, meas_ctx.cfg)
+        ctx = _ucisd_ctx(
+            chol_b, lci1_a, lci1_b, trial.cisd.nocc, meas_ctx.cfg, h1_b=meas_ctx.extras[2]
+        )
         overlap, apply, _ = _ucisd_kernels(trial.cisd)
         cisd = _ucisd_k_energy_common(plain, ham_data, ctx, trial.cisd, apply)
         ratio = overlap(plain, trial.cisd) / reference_overlap_all(plain, trial.sc)
@@ -693,8 +702,7 @@ class UnrestrictedAllCisdModel(UnrestrictedAllModel):
     def terms(common: ScUccsdAllCisdCommon, rows, cfg: ScCcsdMeasCfg, trial: sc_all.ScAllCisdTrial):
         sc = UnrestrictedAllModel.terms(common.sc, rows[:4], cfg, trial.sc)
         chol_a, chol_b, lci1_a, lci1_b = rows[4:]
-        ctx = _ucisd_ctx(None, chol_b, lci1_a, lci1_b, trial.cisd.nocc, cfg)
-        ctx.base.rot_chol_a = chol_a[:, : trial.cisd.nocc[0], :]
+        ctx = _ucisd_ctx(chol_b, lci1_a, lci1_b, trial.cisd.nocc, cfg, chol_a=chol_a)
         # The terms read only the Hamiltonian's (sampled) Cholesky vectors, alpha basis.
         ham = cast(HamChol, SimpleNamespace(chol=chol_a))
         cisd = _ucisd_k_chol_terms(

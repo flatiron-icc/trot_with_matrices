@@ -226,10 +226,11 @@ def _new_ctx(cls, model, ham_data: HamChol, trial_data, cfg: ScCcsdMeasCfg, shar
         extras = tuple(model.extras(ham_data, trial_data))
     else:
         # The guide's tensors, then those the model adds to its base model's.
-        add_tensors = getattr(model, "added_tensors", lambda ham, trial: ())
-        add_extras = getattr(model, "added_extras", lambda ham, trial: ())
-        tensors = shared.tensors + tuple(add_tensors(ham_data, trial_data))
-        extras = shared.extras + tuple(add_extras(ham_data, trial_data))
+        tensors, extras = shared.tensors, shared.extras
+        if hasattr(model, "added_tensors"):
+            tensors = tensors + tuple(model.added_tensors(ham_data, trial_data))
+        if hasattr(model, "added_extras"):
+            extras = extras + tuple(model.added_extras(ham_data, trial_data))
     return cls(
         tensors=tensors,
         extras=extras,
