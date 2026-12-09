@@ -859,3 +859,88 @@ def test_afqmc_any_unrestricted_sc_guide_measures_all_four_kinds(
     for value in kinds.values():
         assert np.isfinite(value.mean_energy_ha)
         assert abs(value.mean_energy_ha - oh_uccsd.e_tot) < 0.1
+
+
+@pytest.mark.parametrize("kind", SC_CCSD_KINDS)
+@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
+@pytest.mark.parametrize("representation", ["dense", "modes"])
+def test_guide_step_continues_the_all_kind_roots(kind, walker_kind, representation):
+    from trot.meas import sc_uccsd as scu_meas
+
+    norb, nocc, nvir = 8, (3, 2), (4, 5)
+    sys = System(norb=norb, nelec=nocc, walker_kind=walker_kind)
+    data = _random_u_data(7, norb, nocc, nvir)
+    if representation == "dense":
+        build = partial(make_sc_uccsd_trial_data, data, sys)
+    else:
+        build = partial(_u_mode_trial, data, sys)
+    guide, estimator = build(kind=kind), build(kind="sc_ccsd_ns_ss")
+    step = scu_meas.guide_branch(estimator, guide)
+    assert step is scu_meas.overlap_continued_branch
+    w_old, w_new = (_walker(seed, norb, nocc, walker_kind) for seed in (11, 12))
+    roots_old = scu.overlap_factors(w_old, guide)[1]
+    # A non-principal estimator branch: every continued root flips with it.
+    branch_old = -all_principal_roots(w_old, estimator)
+    walker, overlap_new, branch = scu_meas.overlap_continued_branch(
+        w_new, roots_old, branch_old, guide
+    )
+    walker_ref, overlap_ref = scu.overlap_continued(w_new, roots_old, guide)
+    principal = all_principal_roots(w_new, estimator)
+    branch_ref = jnp.where(jnp.real(principal / branch_old) < 0.0, -principal, principal)
+    for a, b in zip(jax.tree.leaves(walker), jax.tree.leaves(walker_ref)):
+        assert jnp.array_equal(a, b)
+    assert abs(overlap_new / overlap_ref - 1) < 1e-12
+    assert jnp.allclose(branch, branch_ref, rtol=1e-12, atol=0.0)
+    assert jnp.allclose(branch, -principal, rtol=1e-12, atol=0.0)
+    # Other amplitudes or another reference do not form the estimator's roots.
+    other = _random_u_data(8, norb, nocc, nvir)
+    assert scu_meas.guide_branch(estimator, make_sc_uccsd_trial_data(other, sys, kind=kind)) is None
+    moved = dict(data, mo_coeff_b=_random_u_data(9, norb, nocc, nvir)["mo_coeff_b"])
+    assert scu_meas.guide_branch(estimator, make_sc_uccsd_trial_data(moved, sys, kind=kind)) is None
+
+
+@pytest.mark.parametrize(
+    "guide,walker_kind", [("sc_ccsd", None), ("sc_ccsd_ns_ss", "unrestricted")]
+)
+def test_guide_continued_estimator_roots_match_the_block_continuation(
+    oh_uccsd, guide, walker_kind, monkeypatch
+):
+    from trot.afqmc import Afqmc
+    from trot.meas import sc_uccsd as scu_meas
+
+    original = scu_meas.guide_branch
+    shared_steps = []
+
+    def run(share):
+        def link(estimator_data, guide_data):
+            assert original(estimator_data, guide_data) is scu_meas.overlap_continued_branch
+            if not share:
+                return None
+
+            def counted(*args):
+                shared_steps.append(1)
+                return scu_meas.overlap_continued_branch(*args)
+
+            return counted
+
+        monkeypatch.setattr(scu_meas, "guide_branch", link)
+        af = Afqmc(
+            oh_uccsd,
+            guide=guide,
+            estimator="sc_ccsd_all",
+            n_walkers=8,
+            n_blocks=4,
+            n_eql_blocks=2,
+            seed=3,
+        )
+        af.mixed_precision = False
+        af.walker_kind = walker_kind
+        af.kernel()
+        return sc_all.kind_results(af.qmc_result, float(np.asarray(af.job.ham_data.h0)))
+
+    separate = run(False)
+    assert not shared_steps
+    shared = run(True)
+    assert shared_steps
+    for kind in SC_CCSD_KINDS:
+        assert abs(shared[kind].mean_energy_ha - separate[kind].mean_energy_ha) < 1e-9, kind

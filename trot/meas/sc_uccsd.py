@@ -38,10 +38,13 @@ import numpy as np
 from ..core.ops import EstimatorOps, MeasOps
 from ..core.system import System
 from ..ham.chol import HamChol
+from ..trial.sc_ccsd import SC_CCSD_KINDS
 from ..trial.sc_uccsd import (
+    ScUccsdModeTrial,
     ScUTrial,
     amplitude_matrices,
     apply_channel,
+    continue_overlap,
     excitation_ratios,
     half_greens,
     occupied_block,
@@ -333,9 +336,10 @@ class ScUccsdAllCommon(NamedTuple):
 
 
 def _all_amplitude_matrices(trial: ScUTrial, gs, real_dtype=None):
-    """Stored channel products ``(y_a, y_b)`` and every slot's ``(A_a, A_b)``."""
-    if not trial.spin_separated:
-        raise ValueError("All-kind SC-CCSD needs a trial storing both spin channels separately.")
+    """Stored channel products ``(y_a, y_b)`` and every slot's ``(A_a, A_b)``.
+
+    Every kind stores both channels, so any trial gives all six slots.
+    """
     ys = [apply_channel(trial, channel, gs, real_dtype) for channel in _STORED_CHANNELS]
     mats = []
     for slot in sc_all.SLOTS:
@@ -358,6 +362,48 @@ def all_principal_roots(walker, trial_data: ScUTrial, real_dtype=None) -> jax.Ar
     return principal_roots(mats)
 
 
+def overlap_continued_branch(walker_new, roots_old, branch_old, trial_data: ScUTrial):
+    """:func:`overlap_continued` that also continues the four-kind estimator's roots.
+
+    The guide kind's amplitude matrices are slots of :data:`sc_all.SLOTS`, all
+    formed from the two stored channel products, so one set of channel
+    applications gives every slot's principal roots ``q``. The guide's slots
+    continue its overlap from ``roots_old``; every root is continued from the
+    estimator's ``branch_old`` as by the mixed-estimator block, ``r = +-q`` with
+    ``Re(r / r_old) >= 0``. Returns ``(walker_new', overlap_new, branch_new)``.
+    """
+    dets, greens = half_greens(walker_new, trial_data)
+    _, mats = _all_amplitude_matrices(trial_data, excitation_ratios(trial_data, greens))
+    q_all = principal_roots(mats)
+    kind = SC_CCSD_KINDS.index(trial_data.kind)
+    rows = [2 * i + s for i, slot in enumerate(sc_all.SLOTS) if slot.kind == kind for s in range(2)]
+    walker, overlap_new = continue_overlap(
+        walker_new, dets[0] * dets[1], q_all[np.array(rows)], roots_old, trial_data
+    )
+    return walker, overlap_new, jnp.where(jnp.real(q_all / branch_old) < 0.0, -q_all, q_all)
+
+
+def guide_branch(estimator_data: ScUTrial, guide_data):
+    """:func:`overlap_continued_branch` if ``guide_data`` forms the estimator's roots, else None.
+
+    That holds for a guide trial of the same class with the same reference and
+    the same stored channel operators (host comparison).
+    """
+    if type(guide_data) is not type(estimator_data):
+        return None
+    if not UnrestrictedModel.same_reference(estimator_data, guide_data):
+        return None
+    mode_trial = isinstance(estimator_data, ScUccsdModeTrial)
+    pairs = []
+    for name in ("modes", "eigenvalues") if mode_trial else ("taa", "tab", "tbb"):
+        mine, theirs = getattr(estimator_data, name), getattr(guide_data, name)
+        pairs += list(zip(mine, theirs)) if mode_trial else [(mine, theirs)]
+    for a, b in pairs:
+        if a.dtype != b.dtype or not np.array_equal(np.asarray(a), np.asarray(b)):
+            return None
+    return overlap_continued_branch
+
+
 def reference_overlap_all(walker, trial_data: ScUTrial) -> jax.Array:
     """``s = det(C_a^H W_a) det(C_b^H W_b)``: the root-free reference."""
     walker, _ = sc_all.split_branch(walker)
@@ -372,7 +418,13 @@ def _all_walker_terms(walker, trial: ScUTrial, real_dtype=None):
     gs = excitation_ratios(trial, greens)
     ys, mats = _all_amplitude_matrices(trial, gs, real_dtype)
     a_invs = [tuple(jnp.linalg.inv(a) for a in pair) for pair in mats]
-    roots = principal_roots(mats) if roots is None else roots
+    principal = principal_roots(mats)
+    # The continued roots' signs, applied to this kernel's principal roots.
+    roots = (
+        principal
+        if roots is None
+        else jnp.where(jnp.real(roots / principal) < 0.0, -principal, principal)
+    )
     members = [[i for i, slot in enumerate(sc_all.SLOTS) if p in slot.parts] for p in (0, 1)]
     back = [[jnp.zeros_like(g) for g in gs] for _ in sc_all.SLOTS]
     for p, channel in enumerate(_STORED_CHANNELS):
@@ -496,8 +548,9 @@ def make_sc_uccsd_all_estimator_ops(
 ) -> EstimatorOps:
     """All four unrestricted SC-CCSD energies from one estimator (:mod:`trot.meas.sc_all`).
 
-    The trial must store both spin channels (a spin-separated kind). Every
-    slot's square roots are continued per walker by the mixed-estimator block.
+    Every slot's square roots are continued per walker: by the step of an SC
+    guide with the same reference and stored channels (:func:`guide_branch`),
+    otherwise by the mixed-estimator block.
     """
     _check_system(sys)
     cfg = make_cfg(memory_mode, mixed_precision, chol_batch_size)
@@ -508,8 +561,9 @@ def make_sc_uccsd_all_estimator_ops(
         primary=primary,
         component_sampling=component_sampling,
         component_tuning=component_tuning,
-        # At the precision of the components that use the continued roots.
+        # The components take only the signs of the continued roots.
         branch_roots=partial(all_principal_roots, real_dtype=cfg.mixed_real_dtype),
+        guide_branch=guide_branch,
     )
 
 

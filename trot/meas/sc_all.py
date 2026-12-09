@@ -13,8 +13,9 @@ spin-separated estimator.
 The reference overlap is ``<phi|Phi'>``. Each kind contributes the components
 ``[Omega / <phi|Phi'>, (Omega / <phi|Phi'>) (E - h0)]``, whose block averages
 give its energy. Unrestricted overlaps contain square roots; they are continued
-per walker in ``PropState.branch`` and reach the component kernels through
-:class:`BranchedWalkers`.
+per walker in ``PropState.branch``, by the step of a guide whose overlap forms
+them (``EstimatorOps.guide_branch``) or else by the mixed-estimator block, and
+their signs reach the component kernels through :class:`BranchedWalkers`.
 
 Population control uses the energy of a ``primary`` kind, normally the guide's
 own kind; the guide's local energy is then not evaluated unless
@@ -614,6 +615,7 @@ def all_estimator_ops(
     component_sampling=None,
     component_tuning: PtccsdModePairTuningCfg | None = None,
     branch_roots=None,
+    guide_branch=None,
 ) -> EstimatorOps:
     """Estimator of all four kinds; ``primary``'s energy controls the population."""
     if primary not in SC_CCSD_KINDS:
@@ -655,6 +657,7 @@ def all_estimator_ops(
         use_for_population_control=True,
         branch_roots=branch_roots,
         branch_walkers=with_branch if branched else None,
+        guide_branch=guide_branch,
     )
 
 

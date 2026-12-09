@@ -333,6 +333,18 @@ def _absorb_sign(walker, trial: ScUTrial, sign: jax.Array):
     return walker.at[:, 0].multiply(factor.astype(walker.dtype))
 
 
+def continue_overlap(walker_new, s_new, q_new, roots_old, trial: ScUTrial):
+    """``walker_new`` with the branch sign absorbed, and its continued overlap.
+
+    ``q_new`` are the new walker's principal roots and ``roots_old`` the old
+    walker's; a root whose ratio ``q_new / q_old`` has a negative real part
+    changes sign, so the overlap is ``+-s_new prod q_new``.
+    """
+    flips = jnp.sum(jnp.real(q_new / roots_old) < 0.0)
+    sign = jnp.where(flips % 2 == 1, -1.0, 1.0)
+    return _absorb_sign(walker_new, trial, sign), sign * s_new * jnp.prod(q_new)
+
+
 def overlap_continued(walker_new, roots_old, trial_data: ScUTrial):
     """Continue the square roots to ``walker_new`` from the old walker's principal roots.
 
@@ -341,11 +353,7 @@ def overlap_continued(walker_new, roots_old, trial_data: ScUTrial):
     overlap(walker_old)`` is the continued step ratio.
     """
     s_new, q_new = overlap_factors(walker_new, trial_data)
-    q_old = roots_old
-    flips = jnp.sum(jnp.real(q_new / q_old) < 0.0)
-    sign = jnp.where(flips % 2 == 1, -1.0, 1.0)
-    walker = _absorb_sign(walker_new, trial_data, sign)
-    return walker, sign * s_new * jnp.prod(q_new)
+    return continue_overlap(walker_new, s_new, q_new, roots_old, trial_data)
 
 
 def get_rdm1(trial_data: ScUTrial) -> jax.Array:

@@ -533,7 +533,8 @@ def block_mixed_estimator(
 
     def scan_step(carry: PropState, _x: Any):
         state_new = step(carry)
-        if branch_roots is None:
+        if branch_roots is None or state_new.branch is not None:
+            # No roots, or the guide's step continued them (MeasOps.overlap_continued_branch).
             return state_new, None
         # Continue each estimator root: r_new = +-q_new with Re(r_new / r_old) >= 0.
         roots = wk.vmap_chunked(branch_roots, n_chunks=params.n_chunks, in_axes=(0, None))(

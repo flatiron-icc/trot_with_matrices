@@ -117,10 +117,15 @@ def afqmc_step(
         trotter_ops.apply_trotter, n_chunks=params.n_chunks, in_axes=(0, 0, None, None)
     )(state.walkers, shifted_fields, prop_ctx, params.n_exp_terms)
 
+    branch_new = None
     if overlap_continued is None:
         overlaps_new = wk.vmap_chunked(
             meas_ops.overlap, n_chunks=params.n_chunks, in_axes=(0, None)
         )(walkers_new, trial_data)
+    elif meas_ops.overlap_continued_branch is not None and state.branch is not None:
+        walkers_new, overlaps_new, branch_new = wk.vmap_chunked(
+            meas_ops.overlap_continued_branch, n_chunks=params.n_chunks, in_axes=(0, 0, 0, None)
+        )(walkers_new, roots_old, state.branch, trial_data)
     else:
         walkers_new, overlaps_new = wk.vmap_chunked(
             overlap_continued, n_chunks=params.n_chunks, in_axes=(0, 0, None)
@@ -158,6 +163,7 @@ def afqmc_step(
         pop_control_ene_shift=pop_shift_new,
         e_estimate=state.e_estimate,
         node_encounters=node_encounters_new,
+        branch=branch_new,
     )
 
 

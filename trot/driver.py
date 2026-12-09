@@ -1485,6 +1485,13 @@ def run_mixed_estimator_qmc(
                 state.walkers, estimator_data
             )
         )
+    guide_branch = getattr(estimator_ops, "guide_branch", None)
+    continue_branch = None if guide_branch is None else guide_branch(estimator_data, guide_data)
+    if continue_branch is not None:
+        # The guide's overlap forms the estimator's roots: its step continues them.
+        guide_meas_ops = dataclasses.replace(
+            guide_meas_ops, overlap_continued_branch=continue_branch
+        )
 
     def prepare_sampling():
         nonlocal ham_data, guide_prop_ctx, guide_meas_ctx, estimator_ctx
