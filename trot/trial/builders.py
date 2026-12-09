@@ -355,17 +355,25 @@ def _sc_guide_ops(
     return trial_data, trial_ops, meas_ops
 
 
-def _sc_estimator(sys, trial, prepared, kind, mixed_precision, *, sample, n_chol, primary=None):
+def _sc_estimator(
+    sys, trial, prepared, kind, mixed_precision, *, sample, n_chol, primary=None, cisd_trial=None
+):
     """SC-CCSD projected estimator; sampling uses the PT-CCSD component policy.
 
-    ``kind="sc_ccsd_all"`` measures all four kinds from one trial storing both
-    channels, with ``primary``'s energy controlling the population. Unrestricted
-    square roots are continued along every propagation step by the
-    mixed-estimator block (``EstimatorOps.branch_roots``).
+    ``kind="sc_ccsd_all"`` measures all four kinds and PT2CCSD from one trial
+    storing both channels, and CISD with ``cisd_trial``, with ``primary``'s
+    energy controlling the population. Unrestricted square roots are continued
+    along every propagation step (``EstimatorOps.branch_roots``).
     """
     all_kinds = kind == SC_CCSD_ALL
     storage = "sc_ccsd_ns_ss" if all_kinds else kind
     trial_data = _sc_role_trial(sys, trial, prepared, storage, mixed_precision)
+    if cisd_trial is not None:
+        if not all_kinds:
+            raise ValueError("Only the sc_ccsd_all estimator measures CISD alongside.")
+        from ..meas.sc_all import ScAllCisdTrial
+
+        trial_data = ScAllCisdTrial(trial_data, cisd_trial)
     sampling, tuning = _make_pair_sampling_configs(
         trial_kind="ptccsd",
         n_chol=n_chol,
@@ -382,6 +390,7 @@ def _sc_estimator(sys, trial, prepared, kind, mixed_precision, *, sample, n_chol
             primary=primary or SC_CCSD_KINDS[0],
             component_sampling=sampling,
             component_tuning=tuning,
+            cisd=cisd_trial is not None,
         )
     else:
         if _sc_unrestricted(trial_data):
@@ -608,13 +617,16 @@ def make_estimator(
     mixed_precision: bool = True,
     norb_frozen_core: int | None = None,
     primary: str | None = None,
+    cisd: bool = False,
 ) -> Estimator:
     """Build a projected estimator in the job's orbital basis.
 
     A positive compression tolerance tunes PT component sampling. Independent
     CISD projections evaluate the complex, overlap-reweighted energy deterministically.
-    ``kind="sc_ccsd_all"`` measures all four SC-CCSD kinds; ``primary`` (default
-    ``"sc_ccsd"``) names the kind whose energy controls the population.
+    ``kind="sc_ccsd_all"`` measures all four SC-CCSD kinds and PT2CCSD; ``primary``
+    (default ``"sc_ccsd"``) names the kind whose energy controls the population.
+    With ``cisd`` it also measures the CISD trial of the same amplitudes, with
+    modes at the same compression (:func:`trot.meas.sc_all.estimates`).
     """
     mode_kind = "cisd" if kind == "ucisd" else kind
     policy = _CcOptions.resolve(
@@ -630,6 +642,17 @@ def make_estimator(
             source, kind, modes, walker_kind, norb_frozen_core
         )
         sample = policy.sample and prepared is not None
+        cisd_trial = None
+        if cisd:
+            cisd_trial = make_guide(
+                source,
+                "cisd",
+                compression=compression,
+                pair_sampling=False,
+                walker_kind=walker_kind,
+                mixed_precision=mixed_precision,
+                norb_frozen_core=norb_frozen_core,
+            ).data
         return _sc_estimator(
             sys,
             trial,
@@ -639,6 +662,7 @@ def make_estimator(
             sample=sample,
             n_chol=n_chol,
             primary=primary,
+            cisd_trial=cisd_trial,
         )
     if kind != "ptccsd":
         guide = make_guide(

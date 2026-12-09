@@ -28,8 +28,10 @@ Pair sampling, batching and sharding come from :mod:`trot.meas.sc_common`.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
-from typing import Any, NamedTuple
+from types import SimpleNamespace
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -55,6 +57,7 @@ from ..trial.sc_uccsd import (
     principal_roots,
     virtual_part,
 )
+from ..trial.ucisd_modes import overlap_r as ucisd_overlap
 from .chol_contract import contract_cholesky, contract_half_rotated
 from .chol_setup import transform_cholesky
 from .cisd_modes import CisdModePairSamplingCfg, CisdModePairTuningCfg
@@ -63,6 +66,9 @@ from .ptccsd_modes import PtccsdModePairSamplingCfg, PtccsdModePairTuningCfg
 from . import sc_all
 from .sc_ccsd import estimator_ops, guide_meas_ops, per_vector, q_and_lam, q_overlaps
 from .sc_common import ScCcsdMeasCfg, ScCtx, make_cfg
+from .ucisd import UcisdKEnergyCommon, UcisdMeasCfg, _ucisd_k_chol_terms, _ucisd_k_energy_common
+from .ucisd import build_meas_ctx as build_ucisd_ctx
+from .ucisd_modes import _k_mode_apply_realimag, _k_mode_quadratic_batched_realimag
 
 _SETUP_CHOL_BATCH_SIZE = 256
 
@@ -324,14 +330,17 @@ _STORED_CHANNELS = ("same", "opposite")
 
 
 class ScUccsdAllCommon(NamedTuple):
+    """Walker data of all four kinds and PT2CCSD (columns of :mod:`trot.meas.sc_all`)."""
+
     greens: tuple
     rvs: tuple
     gs: tuple
     ys: tuple  # per stored channel (y_a, y_b)
     a_invs: tuple  # per slot (A_a^{-1}, A_b^{-1})
-    zts: tuple  # per spin (n_kinds, o_s, v_s)
-    ratios: jax.Array  # (n_kinds,): Omega_k / s with continued roots
-    h_t_base: jax.Array  # (n_kinds,)
+    zts: tuple  # per spin (n_kinds + 1, o_s, v_s): C_occ,s^T Z_k,s, then C_occ,s^T y_s
+    theta: jax.Array  # PT2CCSD theta = 1/2 sum_s <y_s, g_s>, y = y_same + y_opposite
+    ratios: jax.Array  # (n_columns,): Omega_k / s with continued roots, then PT2CCSD ones
+    h_t_base: jax.Array  # (n_columns,)
     base: jax.Array
 
 
@@ -438,17 +447,31 @@ def _all_walker_terms(walker, trial: ScUTrial, real_dtype=None):
         for s in range(2):
             y = sc_all.sum_parts([ys[0][s], ys[1][s]], slot.parts)
             z[slot.kind][s] = z[slot.kind][s] + 0.5 * (a_invs[i][s] @ y + back[i][s])
+    # PT2CCSD: theta and Z are the first-order terms of the kinds' ratios and Z.
+    y_pt = [ys[0][s] + ys[1][s] for s in range(2)]
+    theta = 0.5 * sum(jnp.sum(y_pt[s] * gs[s]) for s in range(2))
     zts = tuple(
-        jnp.stack([occupied_block(trial, s).T @ z[k][s] for k in range(sc_all.N_KINDS)])
+        jnp.stack(
+            [
+                occupied_block(trial, s).T @ v
+                for v in [z[k][s] for k in range(sc_all.N_KINDS)] + [y_pt[s]]
+            ]
+        )
         for s in range(2)
     )
     slot_roots = [roots[2 * i] * roots[2 * i + 1] for i in range(len(sc_all.SLOTS))]
-    ratios = jnp.stack([sc_all.kind_products(slot_roots, k) for k in range(sc_all.N_KINDS)])
-    return greens, rvs, gs, tuple(tuple(y) for y in ys), tuple(a_invs), zts, ratios
+    kinds = jnp.stack([sc_all.kind_products(slot_roots, k) for k in range(sc_all.N_KINDS)])
+    pt = jnp.where(jnp.isfinite(theta), 1.0, jnp.nan).astype(kinds.dtype)
+    ratios = jnp.concatenate([kinds, jnp.full((len(sc_all.PT_COLUMNS),), pt)])
+    return greens, rvs, gs, tuple(tuple(y) for y in ys), tuple(a_invs), zts, theta, ratios
 
 
 def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, trial: ScUTrial):
-    """One walker's terms of every kind for each supplied vector, shape ``(n, n_kinds)``."""
+    """One walker's terms of every column for each supplied vector, ``(n, n_columns)``.
+
+    PT2CCSD takes the terms with ``A = I`` and the last ``Zt``: ``electronic_0``
+    the reference terms, ``h_t`` ``theta`` times them plus the first-order terms.
+    """
     mixed_c, mixed_r = cfg.mixed_complex_dtype, cfg.mixed_real_dtype
     acc = jnp.result_type(common.greens[0], jnp.complex64)
     lg: Any = 0.0
@@ -463,7 +486,7 @@ def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, 
         lg = lg + jnp.trace(lg1, axis1=-2, axis2=-1)
         exchange = exchange + jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
         q, lam = q_and_lam(green, occupied_block(trial, s), common.rvs[s], lg1, vir, cfg)
-        # Q_s Zt_k,s^T for every kind k: tau_k gains -tr(Q_s Zt_k,s^T), g2_k <lg1_s, Q_s Zt_k,s^T>.
+        # Q_s Zt_k,s^T for every row k: tau_k gains -tr(Q_s Zt_k,s^T), g2_k <lg1_s, Q_s Zt_k,s^T>.
         qzt = q_overlaps(q, common.zts[s].astype(mixed_c))
         tau = tau - jnp.trace(qzt, axis1=1, axis2=3).astype(acc)
         g2 = g2 + jnp.einsum("gij,gikj->gk", lg1.astype(mixed_c), qzt)
@@ -499,16 +522,23 @@ def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, 
             quad[slot.kind] = quad[slot.kind] + jnp.einsum("gik,gki->g", y_t, y_t).astype(acc)
             m = sc_all.sum_parts([m_parts[0][s], m_parts[1][s]], slot.parts)
             lin[slot.kind] = lin[slot.kind] + jnp.einsum("ji,gij->g", a_inv, m).astype(acc)
-    lg = lg.astype(acc)[:, None]
-    return (
-        0.5 * lg * lg
-        - 0.5 * exchange.astype(acc)[:, None]
-        + lg * tau
-        + 0.5 * tau * tau
-        + g2.astype(acc)
+    n = sc_all.N_KINDS
+    lg = lg.astype(acc)
+    g2 = g2.astype(acc)
+    e0 = 0.5 * lg * lg - 0.5 * exchange.astype(acc)
+    kinds = (
+        e0[:, None]
+        + lg[:, None] * tau[:, :n]
+        + 0.5 * tau[:, :n] * tau[:, :n]
+        + g2[:, :n]
         + 0.5 * jnp.stack(lin, axis=-1)
         - jnp.stack(quad, axis=-1)
     )
+    # PT2CCSD (A = I): <T Lam, Lam> is the trace of M summed over channels and spins.
+    traces = [jnp.trace(m, axis1=-2, axis2=-1) for pair in m_parts for m in pair]
+    lin_pt = jnp.sum(jnp.stack(traces), axis=0).astype(acc)
+    h_t = common.theta.astype(acc) * e0 + lg * tau[:, n] + g2[:, n] + 0.5 * lin_pt
+    return jnp.concatenate([kinds, jnp.stack([jnp.zeros_like(e0), e0, h_t], axis=-1)], axis=-1)
 
 
 class UnrestrictedAllModel(UnrestrictedModel):
@@ -520,20 +550,140 @@ class UnrestrictedAllModel(UnrestrictedModel):
 
     @staticmethod
     def common(walker, ham_data: HamChol, meas_ctx: ScCtx, trial: ScUTrial) -> ScUccsdAllCommon:
-        greens, rvs, gs, ys, a_invs, zts, ratios = _all_walker_terms(
+        greens, rvs, gs, ys, a_invs, zts, theta, ratios = _all_walker_terms(
             walker, trial, meas_ctx.cfg.mixed_real_dtype
         )
-        energy: Any = 0.0
+        one_body: Any = 0.0
+        linear: Any = 0.0
         for s in range(2):
             rows = meas_ctx.extras[s]
             noc = greens[s].shape[0]
             r_h1_p = (greens[s] @ rows.T) @ _greenp(rvs[s])
-            energy = (
-                energy + jnp.sum(rows[:noc] * greens[s]) - jnp.einsum("ia,kia->k", r_h1_p, zts[s])
-            )
+            one_body = one_body + jnp.sum(rows[:noc] * greens[s])
+            linear = linear - jnp.einsum("ia,kia->k", r_h1_p, zts[s])
+        # Kinds; then PT2CCSD theta, electronic_0 and h_t = theta one_body + first order.
+        pt = jnp.stack([theta, one_body, theta * one_body + linear[-1]])
+        energy = jnp.concatenate([one_body + linear[:-1], pt.astype(linear.dtype)])
         return ScUccsdAllCommon(
-            greens, rvs, gs, ys, a_invs, zts, ratios, energy, ham_data.h0 + energy
+            greens, rvs, gs, ys, a_invs, zts, theta, ratios, energy, ham_data.h0 + energy
         )
+
+
+class ScUccsdAllCisdCommon(NamedTuple):
+    """Walker data of the four kinds and PT2CCSD, of CISD, and of every column."""
+
+    sc: ScUccsdAllCommon
+    cisd: UcisdKEnergyCommon
+    ratios: jax.Array  # the kinds', Omega_CISD / s, then PT2CCSD's
+    h_t_base: jax.Array
+    base: jax.Array
+
+
+def _ucisd_ctx(h1_b, chol_b, lci1_a, lci1_b, n_occ: tuple[int, int], cfg: ScCcsdMeasCfg):
+    """The fields of a UCISD context that its energy functions read."""
+    base = SimpleNamespace(
+        h1_b=h1_b,
+        chol_b=chol_b,
+        rot_chol_b=chol_b[:, : n_occ[1], :],
+        lci1_a=lci1_a,
+        lci1_b=lci1_b,
+        # As make_ucisd_mode_meas_ops: the mode products at the mixed dtypes too.
+        cfg=UcisdMeasCfg(
+            memory_mode="high",
+            mixed_real_dtype=cfg.mixed_real_dtype,
+            mixed_complex_dtype=cfg.mixed_complex_dtype,
+            mixed_real_dtype_testing=cfg.mixed_real_dtype,
+            mixed_complex_dtype_testing=cfg.mixed_complex_dtype,
+        ),
+    )
+    return SimpleNamespace(base=base, n_mode_chunks=1)
+
+
+class UnrestrictedAllCisdModel(UnrestrictedAllModel):
+    """The four kinds, PT2CCSD and UCISD (trial :class:`trot.meas.sc_all.ScAllCisdTrial`).
+
+    UCISD is the column ``Omega_UCISD / s`` with energy ``E_UCISD``, its walker
+    part and per-vector terms those of :mod:`trot.meas.ucisd_modes`, which take
+    restricted walkers; so is the reference walker that ranks the Cholesky
+    vectors (the alpha reference orbitals). It stores ``L`` in the beta basis
+    and both ``lci1`` tensors.
+    """
+
+    base_model = UnrestrictedAllModel
+
+    @staticmethod
+    def _ucisd(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
+        return build_ucisd_ctx(ham_data, trial.cisd, UcisdMeasCfg(memory_mode="high"))
+
+    @staticmethod
+    def added_tensors(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
+        ctx = UnrestrictedAllCisdModel._ucisd(ham_data, trial)
+        return ctx.chol_b, ctx.lci1_a, ctx.lci1_b
+
+    @staticmethod
+    def added_extras(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
+        return (UnrestrictedAllCisdModel._ucisd(ham_data, trial).h1_b,)
+
+    @staticmethod
+    def tensors(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
+        return tuple(UnrestrictedAllModel.tensors(ham_data, trial.sc)) + tuple(
+            UnrestrictedAllCisdModel.added_tensors(ham_data, trial)
+        )
+
+    @staticmethod
+    def extras(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
+        return tuple(UnrestrictedAllModel.extras(ham_data, trial.sc)) + tuple(
+            UnrestrictedAllCisdModel.added_extras(ham_data, trial)
+        )
+
+    @staticmethod
+    def reference_walker(trial: sc_all.ScAllCisdTrial):
+        return occupied_orbitals(trial.sc)[0].astype(jnp.complex128)
+
+    @staticmethod
+    def same_reference(trial: sc_all.ScAllCisdTrial, other) -> bool:
+        return UnrestrictedAllModel.same_reference(trial.sc, other)
+
+    @staticmethod
+    def rows(ham_data: HamChol, ctx: ScCtx, trial: sc_all.ScAllCisdTrial, index):
+        sc_ctx = replace(ctx, tensors=ctx.tensors[:3])
+        chol_b, lci1_a, lci1_b = ctx.tensors[3:]
+        sc = UnrestrictedAllModel.rows(ham_data, sc_ctx, trial.sc, index)
+        return tuple(sc) + (ham_data.chol[index], chol_b[index], lci1_a[index], lci1_b[index])
+
+    @staticmethod
+    def common(
+        walker, ham_data: HamChol, meas_ctx: ScCtx, trial: sc_all.ScAllCisdTrial
+    ) -> ScUccsdAllCisdCommon:
+        sc = UnrestrictedAllModel.common(walker, ham_data, meas_ctx, trial.sc)
+        plain, _ = sc_all.split_branch(walker)
+        if isinstance(plain, (tuple, list)):
+            raise TypeError("The UCISD column of the all-kind estimator takes restricted walkers.")
+        chol_b, lci1_a, lci1_b = meas_ctx.tensors[3:]
+        ctx = _ucisd_ctx(meas_ctx.extras[2], chol_b, lci1_a, lci1_b, trial.cisd.nocc, meas_ctx.cfg)
+        cisd = _ucisd_k_energy_common(plain, ham_data, ctx, trial.cisd, _k_mode_apply_realimag)
+        ratio = ucisd_overlap(plain, trial.cisd) / reference_overlap_all(plain, trial.sc)
+        energy = (cisd.base - ham_data.h0).astype(sc.h_t_base.dtype)
+        n = sc_all.N_KINDS
+        ratios = jnp.concatenate(
+            [sc.ratios[:n], ratio[None].astype(sc.ratios.dtype), sc.ratios[n:]]
+        )
+        h_t_base = jnp.concatenate([sc.h_t_base[:n], energy[None], sc.h_t_base[n:]])
+        return ScUccsdAllCisdCommon(sc, cisd, ratios, h_t_base, ham_data.h0 + h_t_base)
+
+    @staticmethod
+    def terms(common: ScUccsdAllCisdCommon, rows, cfg: ScCcsdMeasCfg, trial: sc_all.ScAllCisdTrial):
+        sc = UnrestrictedAllModel.terms(common.sc, rows[:4], cfg, trial.sc)
+        chol_a, chol_b, lci1_a, lci1_b = rows[4:]
+        ctx = _ucisd_ctx(None, chol_b, lci1_a, lci1_b, trial.cisd.nocc, cfg)
+        ctx.base.rot_chol_a = chol_a[:, : trial.cisd.nocc[0], :]
+        # The terms read only the (sampled) alpha-basis rows of the Hamiltonian.
+        ham = cast(HamChol, SimpleNamespace(chol=chol_a))
+        cisd = _ucisd_k_chol_terms(
+            common.cisd, ham, ctx, trial.cisd, _k_mode_quadratic_batched_realimag
+        ).astype(sc.dtype)
+        n = sc_all.N_KINDS
+        return jnp.concatenate([sc[:, :n], cisd[:, None], sc[:, n:]], axis=-1)
 
 
 def make_sc_uccsd_all_estimator_ops(
@@ -545,15 +695,34 @@ def make_sc_uccsd_all_estimator_ops(
     chol_batch_size: int = 64,
     component_sampling: InitialSampling[PtccsdModePairSamplingCfg] | None = None,
     component_tuning: PtccsdModePairTuningCfg | None = None,
+    cisd: bool = False,
 ) -> EstimatorOps:
-    """All four unrestricted SC-CCSD energies from one estimator (:mod:`trot.meas.sc_all`).
+    """All four unrestricted SC-CCSD energies and PT2CCSD's from one estimator.
 
-    Every slot's square roots are continued per walker: by the step of an SC
-    guide with the same reference and stored channels (:func:`guide_branch`),
-    otherwise by the mixed-estimator block.
+    See :mod:`trot.meas.sc_all`. With ``cisd`` the trial is a
+    :class:`trot.meas.sc_all.ScAllCisdTrial` and UCISD's energy is measured too
+    (restricted walkers). Every slot's square roots are continued per walker: by
+    the step of an SC guide with the same reference and stored channels
+    (:func:`guide_branch`), otherwise by the mixed-estimator block.
     """
     _check_system(sys)
+    if cisd and sys.walker_kind.lower() != "restricted":
+        raise ValueError("The UCISD column of the all-kind estimator needs restricted walkers.")
     cfg = make_cfg(memory_mode, mixed_precision, chol_batch_size)
+    # The components take only the signs of the continued roots.
+    roots = partial(all_principal_roots, real_dtype=cfg.mixed_real_dtype)
+    if cisd:
+        return sc_all.all_estimator_ops(
+            UnrestrictedAllCisdModel,
+            lambda walker, trial: reference_overlap_all(walker, trial.sc),
+            cfg,
+            primary=primary,
+            component_sampling=component_sampling,
+            component_tuning=component_tuning,
+            branch_roots=lambda walker, trial: roots(walker, trial.sc),
+            guide_branch=lambda estimator_data, guide: guide_branch(estimator_data.sc, guide),
+            cisd=True,
+        )
     return sc_all.all_estimator_ops(
         UnrestrictedAllModel,
         reference_overlap_all,
@@ -561,8 +730,7 @@ def make_sc_uccsd_all_estimator_ops(
         primary=primary,
         component_sampling=component_sampling,
         component_tuning=component_tuning,
-        # The components take only the signs of the continued roots.
-        branch_roots=partial(all_principal_roots, real_dtype=cfg.mixed_real_dtype),
+        branch_roots=roots,
         guide_branch=guide_branch,
     )
 

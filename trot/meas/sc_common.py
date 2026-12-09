@@ -221,9 +221,18 @@ def _new_ctx(cls, model, ham_data: HamChol, trial_data, cfg: ScCcsdMeasCfg, shar
     cfg = replace(cfg, chol_mesh=cholesky_model_mesh(ham_data.chol))
     if shared is not None:
         print("[setup] reusing the SC-CCSD guide's Cholesky tensors for the estimator", flush=True)
+    if shared is None:
+        tensors = tuple(model.tensors(ham_data, trial_data))
+        extras = tuple(model.extras(ham_data, trial_data))
+    else:
+        # The guide's tensors, then those the model adds to its base model's.
+        add_tensors = getattr(model, "added_tensors", lambda ham, trial: ())
+        add_extras = getattr(model, "added_extras", lambda ham, trial: ())
+        tensors = shared.tensors + tuple(add_tensors(ham_data, trial_data))
+        extras = shared.extras + tuple(add_extras(ham_data, trial_data))
     return cls(
-        tensors=tuple(model.tensors(ham_data, trial_data)) if shared is None else shared.tensors,
-        extras=tuple(model.extras(ham_data, trial_data)) if shared is None else shared.extras,
+        tensors=tensors,
+        extras=extras,
         reference_chol_scores=jnp.empty((0,), dtype=jnp.float64),
         chol_head_indices=jnp.empty((0,), dtype=jnp.int32),
         chol_tail_indices=jnp.empty((0,), dtype=jnp.int32),
@@ -1142,11 +1151,13 @@ def build_estimator_ctx(
 ) -> ScEstimatorCtx:
     # As PT-UCCSD shares the guide's beta Cholesky tensor: reuse an SC guide's
     # per-vector tensors when the models build the same tensors from the same orbitals.
+    # A model extending another (``base_model``) shares that model's tensors.
+    base = getattr(model, "base_model", model)
     shared = None
     if (
         isinstance(guide_ctx, ScGuideCtx)
-        and guide_ctx.model.tensors is model.tensors
-        and guide_ctx.model.extras is model.extras
+        and guide_ctx.model.tensors is base.tensors
+        and guide_ctx.model.extras is base.extras
         and model.same_reference(trial_data, guide_data)
     ):
         shared = guide_ctx

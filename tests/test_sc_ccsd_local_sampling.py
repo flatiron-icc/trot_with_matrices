@@ -140,7 +140,7 @@ def test_abstract_local_trace(kind, role, mixed, n_data, n_model):
         if role == "guide":
             assert value.energy.shape == () and value.energy.dtype == np.float64
         else:
-            width = 2 * sc_all.N_KINDS if role == "all" else 3
+            width = len(sc_all.COMPONENT_NAMES) if role == "all" else 3
             assert value.numerator.shape == (width,)
             assert value.numerator.dtype == np.complex128
     configure = (
@@ -233,7 +233,7 @@ def test_all_kind_components_on_a_model_mesh(n_data, n_model):
         low,
         t,
     )
-    assert shape.shape == (NW, 2 * sc_all.N_KINDS)
+    assert shape.shape == (NW, len(sc_all.COMPONENT_NAMES))
     if jax.default_backend() != "gpu":
         return
     run = jax.jit(wk.vmap_chunked(sc_all.components_kernel, 1, in_axes=(0, None, None, None)))
@@ -290,7 +290,7 @@ def test_branched_unrestricted_walkers_shard_over_the_data_axis():
     trial_r = jax.tree.map(lambda a: replicate(a, mesh), trial)
     ctx = scc.build_estimator_ctx(UnrestrictedAllModel, ham, trial_r, cfg)
     value = jax.eval_shape(run, sharded, ham, ctx, trial_r)
-    assert value.shape == (nw, 2 * sc_all.N_KINDS)
+    assert value.shape == (nw, len(sc_all.COMPONENT_NAMES))
     if jax.default_backend() != "gpu":
         return
     host_ctx = scc.build_estimator_ctx(UnrestrictedAllModel, host_ham, trial, cfg)

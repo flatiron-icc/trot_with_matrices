@@ -1,4 +1,4 @@
-"""All four SC-CCSD energies from one projected estimator.
+"""All four SC-CCSD energies, PT2CCSD's and optionally CISD's, from one estimator.
 
 The kinds (:data:`trot.trial.sc_ccsd.SC_CCSD_KINDS`) differ only in how the
 same- and opposite-spin doubles enter the overlap: the spin-separated kinds
@@ -17,13 +17,33 @@ per walker in ``PropState.branch``, by the step of a guide whose overlap forms
 them (``EstimatorOps.guide_branch``) or else by the mixed-estimator block, and
 their signs reach the component kernels through :class:`BranchedWalkers`.
 
+PT2CCSD shares the reference ``|Phi'> = exp(T1)|HF>`` and the doubles: its
+components ``[theta, electronic_0, h_t]`` (:mod:`trot.meas.ptccsd`) are the
+zeroth- and first-order terms in ``T2`` of the kinds' ``Omega / <phi|Phi'>``
+and ``(Omega / <phi|Phi'>) (E - h0)``, so they are formed from the same
+per-vector quantities with ``A = I``. The doubles are the stored channels,
+``K_ss + K_os``.
+
+CISD (the CISD trial of the same amplitudes, ``c1 = t1`` and ``c2 = t2 + t1 t1``,
+on ``|HF>``) has its own Green function and doubles: a model that measures it
+(trial :class:`ScAllCisdTrial`) adds the CISD walker part and per-vector terms
+of :mod:`trot.meas.cisd_modes` or :mod:`trot.meas.ucisd_modes` as one more
+column, with ratio ``Omega_CISD / <phi|Phi'>``.
+
+The estimator sums columns, each a walker-only part plus a sum of per-vector
+terms times a per-walker ratio: one per kind, with ratio ``Omega / <phi|Phi'>``,
+then CISD's if measured, and three PT2CCSD columns with ratio one
+(:data:`PT_COLUMNS`). A walker leaves a kind, CISD, or PT2CCSD as a whole, when
+its part there is not finite. :func:`estimates` and :func:`component_names` give
+the reported energies and the components.
+
 Population control uses the energy of a ``primary`` kind, normally the guide's
 own kind; the guide's local energy is then not evaluated unless
 ``measure_guide_energy=True``.
 
 Pair sampling evaluates the walker-only parts and an exact Cholesky head for
-every kind and samples walker--Cholesky pairs for the rest; each pair yields
-the terms of all four kinds. Tuning bounds every kind's tail variance with the
+every column and samples walker--Cholesky pairs for the rest; each pair yields
+the terms of all columns. Tuning bounds every column's tail variance with the
 per-vector maximum of their second moments.
 """
 
@@ -32,7 +52,7 @@ from __future__ import annotations
 import math
 import time
 from functools import partial
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -54,6 +74,7 @@ from ..ham.chol import HamChol
 from ..trial.sc_ccsd import SC_CCSD_FORMS, SC_CCSD_KINDS
 from . import pair_sampling, sc_common
 from .pair_sampling import sampling_for_hamiltonian
+from .ptccsd import combine_first_order_energy
 from .ptccsd_modes import (
     PtccsdModePairTuningCfg,
     PtccsdModePopulationStats,
@@ -61,6 +82,36 @@ from .ptccsd_modes import (
 
 SC_CCSD_ALL = "sc_ccsd_all"
 N_KINDS = len(SC_CCSD_KINDS)
+CISD_KIND = "cisd"
+PT_KIND = "ptccsd"
+# The PT2CCSD columns, last, each with ratio one.
+PT_COLUMNS = ("theta", "electronic_0", "h_t")
+N_PT = len(PT_COLUMNS)
+
+
+def estimates(cisd: bool = False) -> tuple[str, ...]:
+    """Every energy the estimator reports: the kinds', optionally CISD's, then PT2CCSD's."""
+    return SC_CCSD_KINDS + ((CISD_KIND,) if cisd else ()) + (PT_KIND,)
+
+
+def component_names(cisd: bool = False) -> tuple[str, ...]:
+    """``[ratio, ratio_energy]`` per kind (and CISD), then PT2CCSD's ratio and columns."""
+    pairs = estimates(cisd)[:-1]
+    return tuple(name for k in pairs for name in (f"{k}_ratio", f"{k}_ratio_energy")) + (
+        f"{PT_KIND}_ratio",
+        *(f"{PT_KIND}_{name}" for name in PT_COLUMNS),
+    )
+
+
+ESTIMATES = estimates()
+COMPONENT_NAMES = component_names()
+
+
+class ScAllCisdTrial(NamedTuple):
+    """Trial data of the estimator with CISD: the SC-CCSD trial and the CISD trial."""
+
+    sc: Any
+    cisd: Any
 
 
 class Slot(NamedTuple):
@@ -81,10 +132,6 @@ def _slots() -> tuple[Slot, ...]:
 
 
 SLOTS = _slots()
-
-COMPONENT_NAMES = tuple(
-    name for kind in SC_CCSD_KINDS for name in (f"{kind}_ratio", f"{kind}_ratio_energy")
-)
 
 
 def sum_parts(values, parts: tuple[int, ...]):
@@ -109,26 +156,50 @@ def kind_products(values: list, kind: int):
 # ---------------------------------------------------------------------------
 
 
-def interleave(ratios: jax.Array, energies_minus_h0: jax.Array) -> jax.Array:
-    """``[ratio, ratio (E - h0)]`` for every kind, in :data:`COMPONENT_NAMES` order.
+def column_valid(valid):
+    """Per-column validity (last axis), the PT2CCSD columns valid only together."""
+    pt = jnp.all(valid[..., -N_PT:], axis=-1, keepdims=True)
+    return jnp.concatenate(
+        [valid[..., :-N_PT], jnp.broadcast_to(pt, valid[..., -N_PT:].shape)], axis=-1
+    )
+
+
+def layout(ratios, weighted):
+    """Components in :func:`component_names` order from per-column sums (last axis).
+
+    ``ratios`` and ``weighted`` hold each column's ratio and ratio times its
+    value: ``[ratio, ratio (E - h0)]`` per kind (and CISD), then the PT2CCSD
+    ratio and its three ratio-weighted columns.
+    """
+    pairs = jnp.stack([ratios[..., :-N_PT], weighted[..., :-N_PT]], axis=-1)
+    pairs = pairs.reshape(pairs.shape[:-2] + (2 * pairs.shape[-2],))
+    return jnp.concatenate([pairs, ratios[..., -N_PT:][..., :1], weighted[..., -N_PT:]], -1)
+
+
+def interleave(ratios: jax.Array, values: jax.Array) -> jax.Array:
+    """One walker's components from its column ratios and values (:func:`layout`).
 
     A kind whose ratio or energy is not finite contributes zeros, so the walker
-    drops out of that kind only, as it would from that kind's own estimator.
+    drops out of that kind only, as it would from that kind's own estimator;
+    PT2CCSD likewise, as a whole.
     """
-    valid = jnp.isfinite(ratios) & jnp.isfinite(energies_minus_h0)
-    pairs = jnp.stack([ratios, ratios * energies_minus_h0], axis=-1)
-    pairs = jnp.where(valid[..., None], pairs, 0.0)
-    return pairs.reshape(pairs.shape[:-2] + (2 * N_KINDS,))
+    valid = column_valid(jnp.isfinite(ratios) & jnp.isfinite(values))
+    return layout(jnp.where(valid, ratios, 0.0), jnp.where(valid, ratios * values, 0.0))
 
 
 def kind_energies(h0, components):
-    """Every kind's energy ``h0 + mean(f (E - h0)) / mean(f)`` (last axis).
+    """The energy of every entry of :func:`estimates` (last axis).
 
-    ``components`` holds each kind's means ``[mean(f), mean(f (E - h0))]``, with
-    ``f = Omega / <phi|Phi'>`` and ``E`` the kind's ratio and local energy.
+    A kind's (or CISD's) means ``[mean(f), mean(f (E - h0))]``, with ``f = Omega /
+    <phi|Phi'>``, give ``h0 + mean(f (E - h0)) / mean(f)``; PT2CCSD's ``[theta,
+    electronic_0, h_t]`` means combine as in
+    :func:`trot.meas.ptccsd.combine_first_order_energy`.
     """
-    pairs = components.reshape(components.shape[:-1] + (N_KINDS, 2))
-    return h0 + pairs[..., 1] / pairs[..., 0]
+    n_pairs = (components.shape[-1] - N_PT - 1) // 2
+    pairs = components[..., : 2 * n_pairs].reshape(components.shape[:-1] + (n_pairs, 2))
+    pt = components[..., 2 * n_pairs :]
+    pt_energy = combine_first_order_energy(h0, pt[..., 1:] / pt[..., :1])
+    return jnp.concatenate([h0 + pairs[..., 1] / pairs[..., 0], pt_energy[..., None]], axis=-1)
 
 
 def combine_kind(h0, components, *, index: int):
@@ -312,13 +383,13 @@ def sample_block_components(
     meas_ctx,
     trial_data,
 ) -> BlockComponentEstimate:
-    """Exact head and walker-only parts plus a sampled pair tail, for every kind.
+    """Exact head and walker-only parts plus a sampled pair tail, for every column.
 
     ``candidate_weights`` are the guide weights reweighted to the reference
-    overlap; each kind adds its overlap ratio. Walkers are proposed from the
-    largest kind weight (optionally mixed with the largest projected head RMS),
-    tail vectors from the context's scores, and each pair contributes all
-    kinds' terms. On a Cholesky model mesh the head and tail are local.
+    overlap; each column adds its ratio. Walkers are proposed from the largest
+    column weight (optionally mixed with the largest projected head RMS), tail
+    vectors from the context's scores, and each pair contributes all columns'
+    terms. On a Cholesky model mesh the head and tail are local.
     """
     sampling = meas_ctx.component_sampling
     if sampling is None:
@@ -349,9 +420,11 @@ def sample_block_components(
             chol_batch_size=sampling.head_chol_batch_size,
             square=head_rms,
         )
-    energies = common.h_t_base + head_sum  # (n_walkers, n_kinds) minus h0, head only
+    energies = common.h_t_base + head_sum  # (n_walkers, n_columns), head only
     # A walker drops out of a kind whose ratio or head energy is not finite only.
-    kind_valid = finite[:, None] & jnp.isfinite(common.ratios) & jnp.isfinite(energies)
+    kind_valid = column_valid(
+        finite[:, None] & jnp.isfinite(common.ratios) & jnp.isfinite(energies)
+    )
     valid = jnp.any(kind_valid, axis=1)
     weights = jnp.where(valid, candidate_weights, 0.0)
     kind_weights = jnp.where(kind_valid, weights[:, None] * common.ratios, 0.0)
@@ -411,7 +484,7 @@ def sample_block_components(
             spread = math.sqrt(first * (sampling.pair_sample_size - first))
             return tail, difference * spread / sampling.pair_sample_size
 
-        zero = jnp.zeros((N_KINDS,), dtype=energy_sum.dtype)
+        zero = jnp.zeros(energy_sum.shape, dtype=energy_sum.dtype)
         if meas_ctx.model_sampling is not None:
             tail, half_difference = pair_sampling.local_cholesky_tail(
                 tail_common,
@@ -425,7 +498,7 @@ def sample_block_components(
                 context_specs_fn=sc_common.local_context_specs,
                 n_chunks=n_chunks,
                 components=True,
-                n_terms=N_KINDS,
+                n_terms=int(energy_sum.shape[0]),
             )
         else:
             tail, half_difference = jax.lax.cond(
@@ -433,7 +506,7 @@ def sample_block_components(
             )
         energy_sum = energy_sum + tail
         if sampling.track_half_sample_diagnostic:
-            # Largest energy noise over the kinds.
+            # Largest noise over the columns.
             noise = _safe_divide(half_difference, ratio_sum)
             worst = jnp.argmax(jnp.abs(noise))
             diagnostics[d_pt_component_sampling_noise_real] = jnp.real(noise[worst])
@@ -442,7 +515,7 @@ def sample_block_components(
         diagnostics[d_pt_component_sampling_noise_real] = jnp.asarray(0.0, dtype=jnp.float64)
         diagnostics[d_pt_component_sampling_noise_imag] = jnp.asarray(0.0, dtype=jnp.float64)
 
-    numerator = jnp.stack([ratio_sum, energy_sum], axis=-1).reshape(2 * N_KINDS)
+    numerator = layout(ratio_sum, energy_sum)
     return BlockComponentEstimate(weight=weight_sum, numerator=numerator, diagnostics=diagnostics)
 
 
@@ -473,13 +546,13 @@ def population_statistics(
     n_walker_chunks: int,
     chol_batch_size: int,
 ):
-    """Per-vector moments bounding every kind's tail, and every kind's exact energy.
+    """Per-vector moments bounding every column's tail, and the exact energy of every estimate.
 
-    For kind ``k`` the pair ``(w, g)`` contributes ``n_kw t_kwg`` to the block
-    energy, with ``n_kw`` the walker's normalized kind weight. The returned
-    second moments are the per-vector maxima over kinds of ``sum_w |Re n_kw
-    t_kwg|^2 / p_w`` (``p_w`` proportional to the largest kind weight) with zero
-    means, an upper bound for each kind's importance-sampling variance.
+    For column ``k`` the pair ``(w, g)`` contributes ``n_kw t_kwg`` to the block
+    value, with ``n_kw`` the walker's normalized column weight. The returned
+    second moments are the per-vector maxima over columns of ``sum_w |Re n_kw
+    t_kwg|^2 / p_w`` (``p_w`` proportional to the largest column weight) with
+    zero means, an upper bound for each column's importance-sampling variance.
     """
     started = time.perf_counter()
     walkers = _walker_axis(walkers)
@@ -496,14 +569,18 @@ def population_statistics(
                 walkers[jnp.asarray(index)], ham_data, meas_ctx, trial_data
             )
 
-    kind_weights = np.zeros((n_walkers, N_KINDS), dtype=np.complex128)
+    kind_weights = None
     for start, stop, common in batches():
         n_valid = stop - start
         ratios = np.asarray(jax.device_get(common.ratios), dtype=np.complex128)[:n_valid]
+        if kind_weights is None:
+            kind_weights = np.zeros((n_walkers, ratios.shape[1]), dtype=np.complex128)
         bases = np.asarray(jax.device_get(common.h_t_base), dtype=np.complex128)[:n_valid]
         valid = np.isfinite(candidate[start:stop, None]) & np.isfinite(ratios) & np.isfinite(bases)
+        valid = np.asarray(column_valid(jnp.asarray(valid)))
         with np.errstate(invalid="ignore"):
             kind_weights[start:stop] = np.where(valid, candidate[start:stop, None] * ratios, 0.0)
+    assert kind_weights is not None
     ratio_sum = np.sum(kind_weights, axis=0)
     if not np.all(np.isfinite(ratio_sum)) or np.any(ratio_sum == 0.0):
         raise ValueError("SC-CCSD calibration population has a zero or nonfinite kind weight.")
@@ -511,11 +588,12 @@ def population_statistics(
     abs_weights = np.max(np.abs(kind_weights), axis=1)
     walker_prob = abs_weights / np.sum(abs_weights)
 
-    second = np.zeros((N_KINDS, n_chol))
-    energies = np.zeros(N_KINDS, dtype=np.complex128)
+    n_columns = kind_weights.shape[1]
+    second = np.zeros((n_columns, n_chol))
+    energies = np.zeros(n_columns, dtype=np.complex128)
     for start, stop, common in batches():
         n_valid = stop - start
-        norm_b = np.zeros((batch, N_KINDS), dtype=np.complex128)
+        norm_b = np.zeros((batch, n_columns), dtype=np.complex128)
         norm_b[:n_valid] = normalized[start:stop]
         prob_b = np.zeros(batch)
         prob_b[:n_valid] = walker_prob[start:stop]
@@ -526,16 +604,21 @@ def population_statistics(
             index = np.minimum(c_start + np.arange(chol_batch_size, dtype=np.int32), n_chol - 1)
             terms = _term_batch(common, jnp.asarray(index), ham_data, meas_ctx, trial_data)
             terms = np.asarray(jax.device_get(terms), dtype=np.complex128)[:, : c_stop - c_start]
-            # Kinds in which a walker is not valid, and nonfinite terms, contribute nothing.
+            # Columns in which a walker is not valid, and nonfinite terms, contribute nothing.
             terms = np.where((norm_b[:, None, :] != 0.0) & np.isfinite(terms), terms, 0.0)
             totals = totals + np.sum(terms, axis=1)
-            projected = np.real(norm_b[:, None, :] * terms)  # (walker, vector, kind)
+            projected = np.real(norm_b[:, None, :] * terms)  # (walker, vector, column)
             safe_prob = np.where(prob_b > 0.0, prob_b, 1.0)[:, None, None]
             contribution = np.where(prob_b[:, None, None] > 0.0, projected**2 / safe_prob, 0.0)
             second[:, c_start:c_stop] += np.sum(contribution, axis=0).T
         energies += np.sum(norm_b[:n_valid] * totals[:n_valid], axis=0)
     bound = np.max(second, axis=0)
-    kind_energy = np.real(energies) + float(np.asarray(ham_data.h0))
+    # Column means (each normalized by its own weight) to the estimates' energies.
+    kind_energy = np.real(
+        np.asarray(
+            kind_energies(float(np.asarray(ham_data.h0)), layout(np.ones(n_columns), energies))
+        )
+    )
     weights_sum = np.sum(candidate)
     stats = PtccsdModePopulationStats(
         term_means=np.zeros(n_chol),
@@ -616,8 +699,12 @@ def all_estimator_ops(
     component_tuning: PtccsdModePairTuningCfg | None = None,
     branch_roots=None,
     guide_branch=None,
+    cisd: bool = False,
 ) -> EstimatorOps:
-    """Estimator of all four kinds; ``primary``'s energy controls the population."""
+    """Estimator of all four kinds and PT2CCSD (and CISD with ``cisd``).
+
+    ``primary``'s energy controls the population.
+    """
     if primary not in SC_CCSD_KINDS:
         raise ValueError(f"primary must be one of {SC_CCSD_KINDS}, got {primary!r}.")
     if component_tuning is not None and component_sampling is None:
@@ -640,7 +727,7 @@ def all_estimator_ops(
         components=components_kernel,
         initial_components=initial_components_kernel,
         combine_energy=partial(combine_kind, index=SC_CCSD_KINDS.index(primary)),
-        component_names=COMPONENT_NAMES,
+        component_names=component_names(cisd),
         build_estimator_ctx=build,
         build_estimator_ctx_from_guide=build,
         block_components=sample_block_components if component_sampling is not None else None,
@@ -675,9 +762,9 @@ class KindEnergy(NamedTuple):
 def kind_results(
     result, h0, *, error_method: str = "gamma", zeta: float | None = 20.0
 ) -> dict[str, KindEnergy]:
-    """Mean and error of every kind from a mixed-estimator result's production blocks.
+    """Mean and error of every entry of :func:`estimates` from a run's production blocks.
 
-    Each kind applies the driver's robust block cleanup (``zeta``, as
+    Each applies the driver's robust block cleanup (``zeta``, as
     ``estimator_outlier_zeta``) to its own block energies, as it would as the
     estimator of a run.
     """
@@ -687,7 +774,8 @@ def kind_results(
     weights = np.asarray(result.estimator_block_weights)
     components = np.asarray(result.estimator_block_components)
     out = {}
-    for index, kind in enumerate(SC_CCSD_KINDS):
+    cisd = components.shape[1] == len(component_names(cisd=True))
+    for index, kind in enumerate(estimates(cisd)):
         combine = partial(combine_kind, index=index)
         _, keep = component_estimator_outlier_mask(h0, weights, components, combine, zeta=zeta)
         analysis = _analyze_component_estimator_errors(

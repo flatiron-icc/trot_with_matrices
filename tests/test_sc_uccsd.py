@@ -21,6 +21,7 @@ from trot.meas.sc_ccsd import make_sc_ccsd_meas_ops
 from trot.meas import sc_all
 from trot.meas.ptccsd_modes import PtccsdModePairSamplingCfg
 from trot.meas.sc_uccsd import (
+    UnrestrictedAllCisdModel,
     UnrestrictedAllModel,
     all_principal_roots,
     make_sc_uccsd_all_estimator_ops,
@@ -813,10 +814,17 @@ def test_all_kind_unrestricted_pair_sampler_is_unbiased():
         walker_guide_policy="head_rms",
     )
     _, numerator = sampled(sampling, jax.random.split(jax.random.PRNGKey(2), 400))
-    for column in range(1, numerator.shape[1], 2):
+    # Every ratio and PT2CCSD's theta are walker-only, hence exact.
+    n_pairs = (numerator.shape[1] - len(sc_all.PT_COLUMNS) - 1) // 2
+    exact = {2 * k for k in range(n_pairs)} | {2 * n_pairs, 2 * n_pairs + 1}
+    for column in range(numerator.shape[1]):
         for part in (np.real, np.imag):
-            mean, error = _mean_and_error(part(np.asarray(numerator[:, column])))
+            values = part(np.asarray(numerator[:, column]))
             expected = float(part(target[column]))
+            if column in exact:
+                assert np.allclose(values, expected, atol=1e-11), column
+                continue
+            mean, error = _mean_and_error(values)
             assert error > 0 and abs(mean - expected) < 5 * error, column
 
 
@@ -944,3 +952,161 @@ def test_guide_continued_estimator_roots_match_the_block_continuation(
     assert shared_steps
     for kind in SC_CCSD_KINDS:
         assert abs(shared[kind].mean_energy_ha - separate[kind].mean_energy_ha) < 1e-9, kind
+
+
+@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
+def test_all_kind_estimator_measures_unrestricted_pt2ccsd(walker_kind):
+    """PT2CCSD's columns: theta and electronic_0 as the dense PT-UCCSD estimator, and h_t
+    from exact derivatives of the PT2CCSD overlap ``<phi|Phi'> (1 + theta)``."""
+    from trot.meas.ptuccsd import make_ptuccsd_estimator_ops
+    from trot.trial.ptuccsd import make_ptuccsd_trial_data
+
+    norb, nocc, nchol = 8, (3, 2), 9
+    nvir = (norb - nocc[0], norb - nocc[1])
+    sys = System(norb=norb, nelec=nocc, walker_kind=walker_kind)
+    ham = testing.make_random_ham_chol(jax.random.PRNGKey(4), norb=norb, n_chol=nchol)
+    data = _random_u_data(7, norb, nocc, nvir)
+    stored = make_sc_uccsd_trial_data(data, sys, kind="sc_ccsd_ns_ss")
+    pt_trial = make_ptuccsd_trial_data(dict(data, t2_layout="iajb"), sys)
+    ops = make_sc_uccsd_all_estimator_ops(sys, mixed_precision=False)
+    pt_ops = make_ptuccsd_estimator_ops(sys, mixed_precision=False)
+    ctx, pt_ctx = ops.build_estimator_ctx(ham, stored), pt_ops.build_estimator_ctx(ham, pt_trial)
+
+    def pt_overlap(walker, trial):
+        theta = pt_ops.components(walker, ham, pt_ctx, trial)[0]
+        return pt_ops.reference_overlap(walker, trial) * (1.0 + theta)
+
+    first = 2 * sc_all.N_KINDS
+    for seed in (11, 12):
+        walker = _walker(seed, norb, nocc, walker_kind)
+        reference = ops.reference_overlap(walker, stored)
+        assert abs(pt_ops.reference_overlap(walker, pt_trial) / reference - 1) < 1e-12
+        values = ops.components(walker, ham, ctx, stored)
+        theta, electronic_0, _ = pt_ops.components(walker, ham, pt_ctx, pt_trial)
+        _, local = _overlap_derivatives(walker, ham, pt_trial, pt_overlap)
+        h_t = (1.0 + theta) * (local - ham.h0) - electronic_0
+        assert values[first] == 1.0
+        expected = jnp.stack([theta, electronic_0, h_t])
+        assert jnp.allclose(values[first + 1 :], expected, rtol=1e-10, atol=1e-10)
+
+
+def _ucisd_trial(data, sys):
+    """The UCISD mode trial of the same amplitudes: ``c1 = t1``, ``c2 = t2 + t1 t1``."""
+    from trot.trial.ucisd_modes import factorize_ucisd_k_modes, make_ucisd_mode_trial_data
+
+    t1a, t1b = data["t1a"], data["t1b"]
+
+    def same(t1):
+        return np.einsum("ia,jb->iajb", t1, t1) - np.einsum("ib,ja->iajb", t1, t1)
+
+    modes = factorize_ucisd_k_modes(
+        data["t2aa"] + same(t1a),
+        data["t2ab"] + np.einsum("ia,jb->iajb", t1a, t1b),
+        data["t2bb"] + same(t1b),
+        threshold=0.0,
+        solver="dense",
+    )
+    record = {
+        "mo_coeff_a": np.eye(sys.norb),
+        "mo_coeff_b": data["mo_coeff_b"],
+        "c1a": t1a,
+        "c1b": t1b,
+        "eigenvalues": modes.eigenvalues,
+        "modes": modes.modes,
+    }
+    return make_ucisd_mode_trial_data(record, sys, mixed_precision=False)
+
+
+def _all_kind_ucisd_inputs():
+    norb, nocc, nchol = 8, (3, 2), 9
+    nvir = (norb - nocc[0], norb - nocc[1])
+    sys = System(norb=norb, nelec=nocc, walker_kind="restricted")
+    ham = testing.make_random_ham_chol(jax.random.PRNGKey(4), norb=norb, n_chol=nchol)
+    data = _random_u_data(7, norb, nocc, nvir)
+    sc = _u_mode_trial(data, sys, "sc_ccsd_ns_ss")
+    return sys, ham, sc_all.ScAllCisdTrial(sc, _ucisd_trial(data, sys))
+
+
+def test_all_kind_estimator_measures_ucisd():
+    """The UCISD column is the UCISD estimator's; the kinds' and PT2CCSD's are unchanged."""
+    from trot.meas.ucisd_modes import make_ucisd_mode_meas_ops
+    from trot.trial.ucisd_modes import overlap_r as ucisd_overlap
+
+    sys, ham, trial = _all_kind_ucisd_inputs()
+    norb, nocc = sys.norb, sys.nelec
+    ops = make_sc_uccsd_all_estimator_ops(sys, mixed_precision=False, cisd=True)
+    plain = make_sc_uccsd_all_estimator_ops(sys, mixed_precision=False)
+    assert ops.component_names == sc_all.component_names(cisd=True)
+    cisd_ops = make_ucisd_mode_meas_ops(sys, mixed_precision=False)
+    ctx, plain_ctx = ops.build_estimator_ctx(ham, trial), plain.build_estimator_ctx(ham, trial.sc)
+    cisd_ctx = cisd_ops.build_meas_ctx(ham, trial.cisd)
+    energy = cisd_ops.require_kernel(k_energy)
+    n = 2 * sc_all.N_KINDS
+    for seed in (11, 12):
+        walker = _walker(seed, norb, nocc, "restricted")
+        values = ops.components(walker, ham, ctx, trial)
+        reference = plain.components(walker, ham, plain_ctx, trial.sc)
+        ratio = ucisd_overlap(walker, trial.cisd) / plain.reference_overlap(walker, trial.sc)
+        local = energy(walker, ham, cisd_ctx, trial.cisd)
+        assert ops.reference_overlap(walker, trial) == plain.reference_overlap(walker, trial.sc)
+        assert jnp.allclose(values[:n], reference[:n], rtol=1e-12, atol=1e-12)
+        assert jnp.allclose(values[n + 2 :], reference[n:], rtol=1e-12, atol=1e-12)
+        expected = jnp.stack([ratio, ratio * (local - ham.h0)])
+        assert jnp.allclose(values[n : n + 2], expected, rtol=1e-10, atol=1e-10)
+        energies = sc_all.kind_energies(ham.h0, values)
+        assert abs(energies[sc_all.estimates(cisd=True).index("cisd")] - local) < 1e-10
+
+
+def test_all_kind_ucisd_pair_sampler_is_unbiased():
+    """With the UCISD column, a full head is exact and a sampled tail is unbiased."""
+    sys, ham, trial = _all_kind_ucisd_inputs()
+    nw = 6
+    walkers = jnp.stack([_walker(30 + i, sys.norb, sys.nelec, "restricted") for i in range(nw)])
+    roots = jax.vmap(all_principal_roots, in_axes=(0, None))(walkers, trial.sc)
+    flips = jnp.where(jnp.arange(roots.size).reshape(roots.shape) % 5 == 0, -1.0, 1.0)
+    branched = sc_all.BranchedWalkers(walkers, roots * flips)
+    weights = jnp.asarray(np.random.default_rng(5).uniform(0.5, 1.5, nw))
+    candidate = weights * jnp.exp(0.3j * jnp.arange(nw))
+    cfg = scc.make_cfg("high", False, 64)
+    model = UnrestrictedAllCisdModel
+    exact_ctx = scc.build_estimator_ctx(model, ham, trial, cfg)
+    components = jax.vmap(sc_all.components_kernel, in_axes=(0, None, None, None))(
+        branched, ham, exact_ctx, trial
+    )
+    assert components.shape[1] == len(sc_all.component_names(cisd=True))
+    target = jnp.sum(candidate[:, None] * components, axis=0)
+
+    def sampled(sampling, keys):
+        ctx = scc.build_estimator_ctx(model, ham, trial, cfg, component_sampling=sampling)
+
+        def one(key):
+            out = sc_all.sample_block_components(branched, candidate, key, 2, ham, ctx, trial)
+            return out.weight, out.numerator
+
+        return jax.jit(jax.vmap(one))(keys)
+
+    nchol = ham.chol.shape[0]
+    weight, numerator = sampled(
+        PtccsdModePairSamplingCfg(chol_head_size=nchol, pair_sample_size=4),
+        jax.random.split(jax.random.PRNGKey(0), 2),
+    )
+    assert np.allclose(weight, jnp.sum(candidate), atol=1e-12)
+    assert np.allclose(numerator, target[None, :], atol=1e-11)
+    sampling = PtccsdModePairSamplingCfg(
+        chol_head_size=3,
+        pair_sample_size=16,
+        rank_head_by_guide=True,
+        walker_guide_policy="head_rms",
+    )
+    _, numerator = sampled(sampling, jax.random.split(jax.random.PRNGKey(2), 400))
+    n_pairs = (numerator.shape[1] - len(sc_all.PT_COLUMNS) - 1) // 2
+    exact = {2 * k for k in range(n_pairs)} | {2 * n_pairs, 2 * n_pairs + 1}
+    for column in range(numerator.shape[1]):
+        for part in (np.real, np.imag):
+            values = part(np.asarray(numerator[:, column]))
+            expected = float(part(target[column]))
+            if column in exact:
+                assert np.allclose(values, expected, atol=1e-11), column
+                continue
+            mean, error = _mean_and_error(values)
+            assert error > 0 and abs(mean - expected) < 5 * error, column

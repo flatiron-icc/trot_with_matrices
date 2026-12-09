@@ -715,6 +715,26 @@ def _near_ref(seed, sys):
     )
 
 
+def _all_kind_cisd_inputs():
+    """The four-kind trial with the CISD trial of the same amplitudes (``ci2 = t2 + t1 t1``)."""
+    from trot.trial.cisd_modes import make_cisd_mode_trial_data
+
+    norb, nocc, core, outer, nchol = 9, 4, 1, 2, 11
+    key = jax.random.PRNGKey(5)
+    sys = System(norb=norb, nelec=(nocc, nocc), walker_kind="restricted")
+    ham = testing.make_random_ham_chol(jax.random.fold_in(key, 1), norb=norb, n_chol=nchol)
+    k1, k2 = jax.random.split(jax.random.fold_in(key, 2))
+    nocc_act, nvir = nocc - core, norb - nocc - outer
+    t1 = 0.1 * np.asarray(jax.random.normal(k1, (nocc_act, nvir)))
+    t2 = 0.15 * np.asarray(jax.random.normal(k2, (nocc_act, nvir, nocc_act, nvir)))
+    t2 = 0.5 * (t2 + t2.transpose(2, 3, 0, 1))
+    sc = _mode_trial({"mo_t": thouless_reference(t1, core, outer), "t2": t2}, sys, "sc_ccsd_ns_ss")
+    ci2 = t2 + np.einsum("ia,jb->iajb", t1, t1)
+    cisd_data = {"ci1": t1, "ci2": ci2, "nocc_t_core": core, "nvir_t_outer": outer}
+    cisd = make_cisd_mode_trial_data(cisd_data, sys, mixed_precision=False)
+    return sys, ham, sc_all.ScAllCisdTrial(sc, cisd)
+
+
 @pytest.mark.parametrize("representation", ["dense", "modes", "truncated"])
 def test_all_kind_estimator_reproduces_each_kind(representation):
     """Each kind's energy and overlap ratio equal its own trial's, at any truncation."""
@@ -756,7 +776,7 @@ def test_all_kind_components_in_batches_and_mixed_precision():
     walker = _near_ref(7, sys)
     high = make_sc_ccsd_all_estimator_ops(sys, mixed_precision=False)
     low = make_sc_ccsd_all_estimator_ops(sys, "low", mixed_precision=False, chol_batch_size=4)
-    assert high.component_names == sc_all.COMPONENT_NAMES and len(high.component_names) == 8
+    assert high.component_names == sc_all.COMPONENT_NAMES and len(high.component_names) == 12
     exact = high.components(walker, ham, high.build_estimator_ctx(ham, stored), stored)
     batched = low.components(walker, ham, low.build_estimator_ctx(ham, stored), stored)
     assert high.initial_components is not None
@@ -776,25 +796,37 @@ def test_all_kind_components_in_batches_and_mixed_precision():
     )
 
 
-def test_all_kind_pair_sampler_is_unbiased():
+def _walker_only_components(n_components):
+    """Indices of the components without Cholesky terms: every ratio, and PT2CCSD's theta."""
+    n_pairs = (n_components - len(sc_all.PT_COLUMNS) - 1) // 2
+    return {2 * k for k in range(n_pairs)} | {2 * n_pairs, 2 * n_pairs + 1}
+
+
+@pytest.mark.parametrize("cisd", [False, True])
+def test_all_kind_pair_sampler_is_unbiased(cisd):
     """A full head is exact; a sampled tail is unbiased for every component."""
-    sys, ham, data = _all_kind_inputs()
-    stored = _mode_trial(data, sys, "sc_ccsd_ns_ss")
+    if cisd:
+        sys, ham, stored = _all_kind_cisd_inputs()
+        model = scm.RestrictedAllCisdModel
+    else:
+        sys, ham, data = _all_kind_inputs()
+        stored = _mode_trial(data, sys, "sc_ccsd_ns_ss")
+        model = scm.RestrictedAllModel
     nw = 6
     walkers = jnp.stack([_near_ref(30 + i, sys) for i in range(nw)])
     weights = jnp.asarray(np.random.default_rng(5).uniform(0.5, 1.5, nw))
     candidate = weights * jnp.exp(0.3j * jnp.arange(nw))
     cfg = scc.make_cfg("high", False, 64)
-    exact_ctx = scc.build_estimator_ctx(scm.RestrictedAllModel, ham, stored, cfg)
+    exact_ctx = scc.build_estimator_ctx(model, ham, stored, cfg)
     components = jax.vmap(sc_all.components_kernel, in_axes=(0, None, None, None))(
         walkers, ham, exact_ctx, stored
     )
+    assert components.shape[1] == len(sc_all.component_names(cisd))
     target = jnp.sum(candidate[:, None] * components, axis=0)
+    exact = _walker_only_components(components.shape[1])
 
     def sampled(sampling, keys):
-        ctx = scc.build_estimator_ctx(
-            scm.RestrictedAllModel, ham, stored, cfg, component_sampling=sampling
-        )
+        ctx = scc.build_estimator_ctx(model, ham, stored, cfg, component_sampling=sampling)
 
         def one(key):
             out = sc_all.sample_block_components(walkers, candidate, key, 2, ham, ctx, stored)
@@ -822,7 +854,7 @@ def test_all_kind_pair_sampler_is_unbiased():
             for part in (np.real, np.imag):
                 mean, error = _mean_and_error(part(np.asarray(numerator[:, column])))
                 expected = float(part(target[column]))
-                if column % 2 == 0:  # f_k: exact, not sampled
+                if column in exact:  # walker-only: exact, not sampled
                     assert np.allclose(np.asarray(part(numerator[:, column])), expected, atol=1e-11)
                 else:
                     assert error > 0 and abs(mean - expected) < 5 * error, (column, policy)
@@ -889,7 +921,7 @@ def test_afqmc_any_sc_guide_measures_all_four_kinds(water_ccsd, guide, options):
     assert (job.estimator.ops.block_components is not None) == bool(options)
     assert isinstance(result, MixedEstimatorQmcResult)
     kinds = sc_all.kind_results(result, float(np.asarray(job.ham_data.h0)))
-    assert set(kinds) == set(SC_CCSD_KINDS)
+    assert tuple(kinds) == sc_all.ESTIMATES
     # The guide's kind controls the population and is the reported energy.
     assert abs(kinds[guide].mean_energy_ha - energy) < 1e-10
     for value in kinds.values():
@@ -902,7 +934,9 @@ def test_all_kind_estimator_takes_its_primary_from_a_prebuilt_guide(water_ccsd):
     guide = make_guide(staged, "sc_ccsd_ns_ss", mixed_precision=False)
     job = setup(staged, guide=guide, estimator="sc_ccsd_all", mixed_precision=False)
     assert job.estimator is not None
-    components = jnp.asarray(np.random.default_rng(0).uniform(0.5, 1.5, 2 * sc_all.N_KINDS))
+    components = jnp.asarray(
+        np.random.default_rng(0).uniform(0.5, 1.5, len(sc_all.COMPONENT_NAMES))
+    )
     index = SC_CCSD_KINDS.index("sc_ccsd_ns_ss")
     energy = job.estimator.ops.combine_energy(0.0, components)
     assert energy == sc_all.kind_energies(0.0, components)[index]
@@ -918,9 +952,14 @@ def test_kind_results_clean_each_kind_on_its_own_blocks():
     ratios = rng.uniform(0.9, 1.1, (n_blocks, sc_all.N_KINDS))
     energies = -1.0 + 1e-3 * rng.normal(size=(n_blocks, sc_all.N_KINDS))
     energies[7, 2] = 5.0  # an outlier of the third kind only
-    components = np.stack([ratios, ratios * energies], axis=-1).reshape(n_blocks, -1)
+    pt = np.column_stack(
+        [np.ones(n_blocks), 0.1 + 1e-3 * rng.normal(size=(n_blocks, 3))]
+    )  # PT2CCSD [ratio, theta, electronic_0, h_t]
+    kinds_part = np.stack([ratios, ratios * energies], axis=-1).reshape(n_blocks, -1)
+    components = np.concatenate([kinds_part, pt], axis=1)
     result = SimpleNamespace(estimator_block_weights=weights, estimator_block_components=components)
     kinds = sc_all.kind_results(result, 0.0, error_method="blocking")
+    assert tuple(kinds) == sc_all.ESTIMATES
     for index, kind in enumerate(SC_CCSD_KINDS):
         keep = np.ones(n_blocks, dtype=bool)
         if index == 2:
@@ -928,6 +967,8 @@ def test_kind_results_clean_each_kind_on_its_own_blocks():
         num = np.sum(weights[keep] * components[keep, 2 * index + 1])
         den = np.sum(weights[keep] * components[keep, 2 * index])
         assert abs(kinds[kind].mean_energy_ha - num / den) < 1e-12, kind
+    theta, e0, h_t = (np.sum(weights * pt[:, c]) / np.sum(weights) for c in (1, 2, 3))
+    assert abs(kinds["ptccsd"].mean_energy_ha - (e0 + h_t - theta * e0)) < 1e-12
 
 
 class _InvalidThirdKind(scm.RestrictedAllModel):
@@ -954,7 +995,7 @@ def test_an_invalid_kind_drops_the_walker_from_that_kind_only():
     reference, values = run(walkers, ham, plain, stored), run(walkers, ham, marked, stored)
     assert bool(jnp.all(jnp.isfinite(values)))
     assert jnp.allclose(values[0, 4:6], 0.0)  # third kind of the marked walker
-    others = [c for c in range(2 * sc_all.N_KINDS) if c not in (4, 5)]
+    others = [c for c in range(len(sc_all.COMPONENT_NAMES)) if c not in (4, 5)]
     assert jnp.allclose(values[:, others], reference[:, others], rtol=1e-12, atol=1e-12)
     sampling = PtccsdModePairSamplingCfg(
         chol_head_size=3, pair_sample_size=16, walker_guide_policy="head_rms"
@@ -965,8 +1006,65 @@ def test_an_invalid_kind_drops_the_walker_from_that_kind_only():
     )
     assert bool(jnp.all(jnp.isfinite(out.numerator)))
     target_ratio = jnp.sum(candidate[:, None] * values, axis=0)
-    assert jnp.allclose(out.numerator[0::2], target_ratio[0::2], rtol=1e-12, atol=1e-12)
+    # The walker-only components: every ratio, and PT2CCSD's theta.
+    exact = np.array(
+        [2 * k for k in range(sc_all.N_KINDS)] + [2 * sc_all.N_KINDS, 2 * sc_all.N_KINDS + 1]
+    )
+    assert jnp.allclose(out.numerator[exact], target_ratio[exact], rtol=1e-12, atol=1e-12)
     stats, energies = sc_all.population_statistics(
         walkers, candidate, ham, ctx, stored, n_walker_chunks=2, chol_batch_size=4
     )
     assert np.all(np.isfinite(stats.term_second_moments)) and np.all(np.isfinite(energies))
+
+
+def test_all_kind_estimator_measures_pt2ccsd():
+    """PT2CCSD's columns equal the dense PT2CCSD estimator's components on the same walkers."""
+    from trot.meas.ptccsd import combine_first_order_energy, make_ptccsd_estimator_ops
+    from trot.trial.ptccsd import make_ptccsd_trial_data
+
+    sys, ham, data = _all_kind_inputs()
+    stored = make_sc_ccsd_trial_data(data, sys, kind="sc_ccsd_ns_ss")
+    pt_trial = make_ptccsd_trial_data(data, sys)
+    ops = make_sc_ccsd_all_estimator_ops(sys, mixed_precision=False)
+    pt_ops = make_ptccsd_estimator_ops(sys, mixed_precision=False)
+    ctx, pt_ctx = ops.build_estimator_ctx(ham, stored), pt_ops.build_estimator_ctx(ham, pt_trial)
+    first = 2 * sc_all.N_KINDS
+    for seed in (7, 8):
+        walker = _near_ref(seed, sys)
+        reference = ops.reference_overlap(walker, stored)
+        assert abs(pt_ops.reference_overlap(walker, pt_trial) / reference - 1) < 1e-12
+        values = ops.components(walker, ham, ctx, stored)
+        pt = pt_ops.components(walker, ham, pt_ctx, pt_trial)
+        assert values[first] == 1.0
+        assert jnp.allclose(values[first + 1 :], pt, rtol=1e-10, atol=1e-10), (values, pt)
+        energy = sc_all.kind_energies(ham.h0, values)[-1]
+        assert abs(energy - combine_first_order_energy(ham.h0, pt)) < 1e-10
+
+
+def test_all_kind_estimator_measures_cisd():
+    """The CISD column is the CISD estimator's; the kinds' and PT2CCSD's are unchanged."""
+    from trot.meas.cisd_modes import make_cisd_mode_meas_ops
+    from trot.trial.cisd_modes import overlap_r as cisd_overlap
+
+    sys, ham, trial = _all_kind_cisd_inputs()
+    ops = make_sc_ccsd_all_estimator_ops(sys, mixed_precision=False, cisd=True)
+    plain = make_sc_ccsd_all_estimator_ops(sys, mixed_precision=False)
+    assert ops.component_names == sc_all.component_names(cisd=True)
+    cisd_ops = make_cisd_mode_meas_ops(sys, mixed_precision=False)
+    ctx, plain_ctx = ops.build_estimator_ctx(ham, trial), plain.build_estimator_ctx(ham, trial.sc)
+    cisd_ctx = cisd_ops.build_meas_ctx(ham, trial.cisd)
+    energy = cisd_ops.require_kernel(k_energy)
+    n = 2 * sc_all.N_KINDS
+    for seed in (7, 8):
+        walker = _near_ref(seed, sys)
+        values = ops.components(walker, ham, ctx, trial)
+        reference = plain.components(walker, ham, plain_ctx, trial.sc)
+        ratio = cisd_overlap(walker, trial.cisd) / plain.reference_overlap(walker, trial.sc)
+        local = energy(walker, ham, cisd_ctx, trial.cisd)
+        assert ops.reference_overlap(walker, trial) == plain.reference_overlap(walker, trial.sc)
+        assert jnp.allclose(values[:n], reference[:n], rtol=1e-12, atol=1e-12)
+        assert jnp.allclose(values[n + 2 :], reference[n:], rtol=1e-12, atol=1e-12)
+        expected = jnp.stack([ratio, ratio * (local - ham.h0)])
+        assert jnp.allclose(values[n : n + 2], expected, rtol=1e-10, atol=1e-10)
+        energies = sc_all.kind_energies(ham.h0, values)
+        assert abs(energies[sc_all.estimates(cisd=True).index("cisd")] - local) < 1e-10
