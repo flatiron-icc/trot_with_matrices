@@ -132,6 +132,67 @@ def sc_ccsd_walker(walker: jax.Array, trial: ScTrial) -> ScCcsdWalker:
     return ScCcsdWalker(half_green, greenp_coeff, g, tuple(zs), tuple(a_invs), zt)
 
 
+def q_and_lam(green, cocc, r_v, lg1, vir_rows, cfg: ScCcsdMeasCfg):
+    """``Q = (R L B) P`` and ``Lam = -C_occ Q`` for every supplied vector.
+
+    ``green`` is the half Green function ``R`` (o, n), ``cocc`` is ``C_occ`` (o, o),
+    ``r_v`` the block ``R_v`` (o, v) of ``P = [R_v; -I]``, ``lg1`` the vectors'
+    (o, o) matrices and ``vir_rows`` the rows ``L[vir, :]`` of each vector
+    (g, v, n). With ``R L B = [lg1^T, R L[:, vir]]``,
+
+        Q = lg1^T R_v - R L[:, vir],   Lam = -(lg1 C_occ^T)^T R_v + (C_occ R) L[:, vir],
+
+    where ``R L[:, vir]`` and ``(C_occ R) L[:, vir]`` come from one contraction
+    over the stacked rows ``[R; C_occ R]``. The unrestricted kernels pass each
+    spin's ``R_s``, ``C_occ,s``, ``R_s V_s`` and rows ``V_s^T L``.
+    """
+    nocc = r_v.shape[0]
+    mixed_c = cfg.mixed_complex_dtype
+    # Same mixed-precision contraction as PT-CCSD; it reads only the dtypes of cfg.
+    gl = _energy_gl_batched(
+        jnp.concatenate([green, cocc.astype(green.dtype) @ green]),
+        vir_rows,
+        cfg,  # pyright: ignore[reportArgumentType]
+    ).astype(mixed_c)
+    n_vec = lg1.shape[0]
+    r_v = r_v.astype(mixed_c)
+    lg1 = lg1.astype(mixed_c)
+    q = jnp.einsum("gki,ka->gia", lg1, r_v) - gl[:, :nocc]
+    lc = (lg1.reshape(n_vec * nocc, nocc) @ cocc.astype(mixed_c).T).reshape(n_vec, nocc, nocc)
+    lam = gl[:, nocc:] - jnp.einsum("gki,ka->gia", lc, r_v)
+    return q, lam
+
+
+def q_overlaps(q, zts):
+    """``Q_g Zt_k^T`` for every vector ``g`` and every ``Zt_k`` in ``zts`` (n_k, o, v).
+
+    One GEMM; the result has shape (g, o, n_k, o).
+    """
+    n_vec, nocc, nvir = q.shape
+    n_k = zts.shape[0]
+    flat = q.reshape(n_vec * nocc, nvir) @ zts.reshape(n_k * nocc, nvir).T
+    return flat.reshape(n_vec, nocc, n_k, nocc)
+
+
+def per_vector(left, right):
+    """``(g, o, v) x (o2, v) -> (g, o, o2)``: ``left_g right^T`` as one (g * o, v) GEMM."""
+    n_vec, nocc, nvir = left.shape
+    return (left.reshape(n_vec * nocc, nvir) @ right.T).reshape(n_vec, nocc, right.shape[0])
+
+
+def _q_and_lam(common, lg1, chol, cfg: ScCcsdMeasCfg, trial: ScTrial):
+    """:func:`q_and_lam` for the restricted trial."""
+    nocc, nvir = trial.nocc, trial.nvir
+    return q_and_lam(
+        common.half_green,
+        trial.mo_t.conj()[:nocc],
+        common.greenp_coeff[:nocc],
+        lg1,
+        chol[:, nocc : nocc + nvir, :],
+        cfg,
+    )
+
+
 def sc_ccsd_chol_terms(
     common: ScCcsdCommon,
     chol: jax.Array,
@@ -140,7 +201,7 @@ def sc_ccsd_chol_terms(
     trial: ScTrial,
 ) -> jax.Array:
     """Return one walker's complex energy term for each supplied Cholesky vector."""
-    nocc, nvir = trial.nocc, trial.nvir
+    nocc = trial.nocc
     mixed_c, mixed_r = cfg.mixed_complex_dtype, cfg.mixed_real_dtype
     half_green = common.half_green
     acc = jnp.result_type(half_green, jnp.complex64)
@@ -149,17 +210,11 @@ def sc_ccsd_chol_terms(
     lg = jnp.trace(lg1, axis1=-2, axis2=-1)
     e20 = 2.0 * lg * lg - jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
 
-    # Same mixed-precision contraction as PT-CCSD; it reads only the dtypes of cfg.
-    gl_vir = _energy_gl_batched(
-        half_green, chol[:, nocc : nocc + nvir, :], cfg  # pyright: ignore[reportArgumentType]
-    )
-    gl_trial = jnp.concatenate([jnp.swapaxes(lg1, -1, -2).astype(mixed_c), gl_vir], axis=-1)
-    q = jnp.einsum("giq,qa->gia", gl_trial, common.greenp_coeff.astype(mixed_c))
-    zt = common.zt.astype(mixed_c)
-    t = -2.0 * jnp.einsum("gia,ia->g", q, zt)
-    g2 = jnp.einsum("gia,ka,gik->g", q, zt, lg1.astype(mixed_c), optimize="optimal")
-    cocc = trial.mo_t.conj()[:nocc].astype(mixed_c)
-    lam = -jnp.einsum("ij,gja->gia", cocc, q)
+    q, lam = _q_and_lam(common, lg1, chol, cfg, trial)
+    # Q_g Zt^T: t_g = -2 tr(Q_g Zt^T) and g2_g = tr(Q_g Zt^T lg1_g^T).
+    qzt = q_overlaps(q, common.zt.astype(mixed_c)[None])[:, :, 0]
+    t = -2.0 * jnp.trace(qzt, axis1=-2, axis2=-1)
+    g2 = jnp.sum(lg1.astype(mixed_c) * qzt, axis=(-1, -2))
 
     kappas = apply_channels(trial, lam[:, trial.ncore :], real_dtype=mixed_r)
     g = common.g.astype(mixed_c)
@@ -169,12 +224,15 @@ def sc_ccsd_chol_terms(
     for z, a_inv, kappa in zip(common.zs, common.a_invs, kappas):
         kappa = pad_core(trial, kappa.astype(mixed_c))
         a_inv = a_inv.astype(mixed_c)
-        d_n = jnp.einsum("ia,gja->gij", z.astype(mixed_c), lam)
-        d_n = 0.5 * (d_n + jnp.einsum("gia,ja->gij", kappa, g))
+        # dNt_c^T, then y_cg^T = dNt_c^T A_c^{-T}; tr(y^2) = tr((y^T)^2).
+        d_t = 0.5 * (
+            per_vector(lam, z.astype(mixed_c)) + jnp.swapaxes(per_vector(kappa, g), -1, -2)
+        )
         if symmetric:
-            d_n = 0.5 * (d_n + jnp.swapaxes(d_n, -1, -2))
-        y = jnp.einsum("ij,gjk->gik", a_inv, d_n)
-        quad = quad + jnp.einsum("gik,gki->g", y, y).astype(acc)
+            d_t = 0.5 * (d_t + jnp.swapaxes(d_t, -1, -2))
+        n_vec = lam.shape[0]
+        y_t = (d_t.reshape(n_vec * nocc, nocc) @ a_inv.T).reshape(n_vec, nocc, nocc)
+        quad = quad + jnp.einsum("gik,gki->g", y_t, y_t).astype(acc)
         lin = lin + jnp.einsum("gia,ji,gja->g", kappa, a_inv, lam, optimize="optimal").astype(acc)
 
     t = t.astype(acc)
@@ -509,7 +567,7 @@ def sc_all_chol_terms(common: ScAllCommon, chol, rot_chol, cfg: ScCcsdMeasCfg, t
     The kind-independent part and the two channel applications are those of
     :func:`sc_ccsd_chol_terms`; each slot then adds only occupied-space algebra.
     """
-    nocc, nvir = trial.nocc, trial.nvir
+    nocc = trial.nocc
     mixed_c, mixed_r = cfg.mixed_complex_dtype, cfg.mixed_real_dtype
     half_green = common.half_green
     acc = jnp.result_type(half_green, jnp.complex64)
@@ -517,27 +575,21 @@ def sc_all_chol_terms(common: ScAllCommon, chol, rot_chol, cfg: ScCcsdMeasCfg, t
     lg1 = contract_half_rotated(rot_chol, half_green, exchange=True)  # (g, o, o)
     lg = jnp.trace(lg1, axis1=-2, axis2=-1)
     e20 = 2.0 * lg * lg - jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
-    gl_vir = _energy_gl_batched(
-        half_green, chol[:, nocc : nocc + nvir, :], cfg  # pyright: ignore[reportArgumentType]
-    )
-    gl_trial = jnp.concatenate([jnp.swapaxes(lg1, -1, -2).astype(mixed_c), gl_vir], axis=-1)
-    q = jnp.einsum("giq,qa->gia", gl_trial, common.greenp_coeff.astype(mixed_c))
-    zts = common.zts.astype(mixed_c)
-    t = -2.0 * jnp.einsum("gia,kia->gk", q, zts)
-    w = jnp.einsum("gik,gia->gka", lg1.astype(mixed_c), q)
-    g2 = jnp.einsum("gja,kja->gk", w, zts)
-    cocc = trial.mo_t.conj()[:nocc].astype(mixed_c)
-    lam = -jnp.einsum("ij,gja->gia", cocc, q)
+    q, lam = _q_and_lam(common, lg1, chol, cfg, trial)
+    # Q_g Zt_k^T for every kind k: t_gk = -2 tr(Q_g Zt_k^T), g2_gk = tr(Q_g Zt_k^T lg1_g^T).
+    qzt = q_overlaps(q, common.zts.astype(mixed_c))
+    t = -2.0 * jnp.trace(qzt, axis1=1, axis2=3)
+    g2 = jnp.einsum("gij,gikj->gk", lg1.astype(mixed_c), qzt)
 
     kappas = [
         pad_core(trial, kappa.astype(mixed_c))
         for kappa in apply_channels(trial, lam[:, trial.ncore :], real_dtype=mixed_r)
     ]
     g = common.g.astype(mixed_c)
-    # Per stored channel: dN (before symmetrization) and M[i, j] = sum_a kappa_ia lam_ja.
-    d_parts = [
-        0.5
-        * (jnp.einsum("ia,gja->gij", z.astype(mixed_c), lam) + jnp.einsum("gia,ja->gij", kappa, g))
+    n_vec = lam.shape[0]
+    # Per stored channel: dNt^T before symmetrization, and M[i, j] = sum_a kappa_ia lam_ja.
+    d_ts = [
+        0.5 * (per_vector(lam, z.astype(mixed_c)) + jnp.swapaxes(per_vector(kappa, g), -1, -2))
         for z, kappa in zip(common.zs, kappas)
     ]
     m_parts = [jnp.einsum("gia,gja->gij", kappa, lam) for kappa in kappas]
@@ -545,11 +597,12 @@ def sc_all_chol_terms(common: ScAllCommon, chol, rot_chol, cfg: ScCcsdMeasCfg, t
     quad = [jnp.zeros(lg.shape, dtype=acc) for _ in range(sc_all.N_KINDS)]
     for slot, a_inv in zip(sc_all.SLOTS, common.a_invs):
         a_inv = a_inv.astype(mixed_c)
-        d_n = sc_all.sum_parts(d_parts, slot.parts)
+        d_t = sc_all.sum_parts(d_ts, slot.parts)
         if slot.symmetric:
-            d_n = 0.5 * (d_n + jnp.swapaxes(d_n, -1, -2))
-        y = jnp.einsum("ij,gjk->gik", a_inv, d_n)
-        quad[slot.kind] = quad[slot.kind] + jnp.einsum("gik,gki->g", y, y).astype(acc)
+            d_t = 0.5 * (d_t + jnp.swapaxes(d_t, -1, -2))
+        # y^T = dNt^T A^{-T}; tr(y^2) = tr((y^T)^2).
+        y_t = (d_t.reshape(n_vec * nocc, nocc) @ a_inv.T).reshape(n_vec, nocc, nocc)
+        quad[slot.kind] = quad[slot.kind] + jnp.einsum("gik,gki->g", y_t, y_t).astype(acc)
         m = sc_all.sum_parts(m_parts, slot.parts)
         lin[slot.kind] = lin[slot.kind] + jnp.einsum("ji,gij->g", a_inv, m).astype(acc)
 

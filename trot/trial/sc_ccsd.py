@@ -256,12 +256,22 @@ ScTrial = ScCcsdTrial | ScCcsdModeTrial
 
 
 def _real_linear(apply_real, x: jax.Array, real_dtype) -> jax.Array:
-    """Apply a real linear map to real and imaginary parts at ``real_dtype``."""
-    real = apply_real(jnp.real(x).astype(real_dtype))
+    """Apply a real linear map to real and imaginary parts at ``real_dtype``.
+
+    Batched inputs send both parts through one application along a stacked
+    leading axis. A single vector keeps two matrix-vector products: stacked, it
+    becomes a two-row matrix product, which the default matmul precision runs in
+    TF32 on A100 GPUs.
+    """
     if not jnp.iscomplexobj(x):
-        return real
+        return apply_real(jnp.real(x).astype(real_dtype))
     complex_dtype = jnp.result_type(real_dtype, jnp.complex64)
-    imag = apply_real(jnp.imag(x).astype(real_dtype))
+    if x.ndim > 1:
+        both = apply_real(jnp.stack([jnp.real(x), jnp.imag(x)]).astype(real_dtype))
+        real, imag = both[0], both[1]
+    else:
+        real = apply_real(jnp.real(x).astype(real_dtype))
+        imag = apply_real(jnp.imag(x).astype(real_dtype))
     return real.astype(complex_dtype) + jnp.asarray(1j, dtype=complex_dtype) * imag
 
 

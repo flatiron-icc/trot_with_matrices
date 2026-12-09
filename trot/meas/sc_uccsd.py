@@ -56,9 +56,9 @@ from .chol_contract import contract_cholesky, contract_half_rotated
 from .chol_setup import transform_cholesky
 from .cisd_modes import CisdModePairSamplingCfg, CisdModePairTuningCfg
 from .pair_sampling import InitialSampling
-from .ptccsd_modes import PtccsdModePairSamplingCfg, PtccsdModePairTuningCfg, _energy_gl_batched
+from .ptccsd_modes import PtccsdModePairSamplingCfg, PtccsdModePairTuningCfg
 from . import sc_all
-from .sc_ccsd import estimator_ops, guide_meas_ops
+from .sc_ccsd import estimator_ops, guide_meas_ops, per_vector, q_and_lam, q_overlaps
 from .sc_common import ScCcsdMeasCfg, ScCtx, make_cfg
 
 _SETUP_CHOL_BATCH_SIZE = 256
@@ -113,13 +113,12 @@ def sc_uccsd_chol_terms(common: ScUccsdCommon, rows, cfg: ScCcsdMeasCfg, trial: 
         lg1 = contract_half_rotated(rot, green, exchange=True)  # (g, o, o)
         lg = lg + jnp.trace(lg1, axis1=-2, axis2=-1)
         exchange = exchange + jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
-        gl_vir = _energy_gl_batched(green, vir, cfg)  # pyright: ignore[reportArgumentType]
-        gl = jnp.concatenate([jnp.swapaxes(lg1, -1, -2).astype(mixed_c), gl_vir], axis=-1)
-        q = jnp.einsum("giq,qa->gia", gl, _greenp(common.rvs[s]).astype(mixed_c))
-        zt = common.zts[s].astype(mixed_c)
-        tau = tau - jnp.einsum("gia,ia->g", q, zt).astype(acc)
-        g2 = g2 + jnp.einsum("gia,ka,gik->g", q, zt, lg1.astype(mixed_c), optimize="optimal")
-        lams.append(-jnp.einsum("ij,gja->gia", occupied_block(trial, s).astype(mixed_c), q))
+        q, lam = q_and_lam(green, occupied_block(trial, s), common.rvs[s], lg1, vir, cfg)
+        # Q_s Zt_s^T: tau gains -tr(Q_s Zt_s^T) = <Lam_s, Z_s>, g2 gains <lg1_s, Q_s Zt_s^T>.
+        qzt = q_overlaps(q, common.zts[s].astype(mixed_c)[None])[:, :, 0]
+        tau = tau - jnp.trace(qzt, axis1=-2, axis2=-1).astype(acc)
+        g2 = g2 + jnp.sum(lg1.astype(mixed_c) * qzt, axis=(-1, -2))
+        lams.append(lam)
 
     symmetric = trial.form == "symmetric"
     lin = quad = jnp.zeros(lg.shape, dtype=acc)
@@ -127,12 +126,16 @@ def sc_uccsd_chol_terms(common: ScUccsdCommon, rows, cfg: ScCcsdMeasCfg, trial: 
         kappas = apply_channel(trial, channel, tuple(lams), real_dtype=mixed_r)
         for y, a_inv, kappa, lam, g in zip(ys, invs, kappas, lams, common.gs):
             kappa, a_inv = kappa.astype(mixed_c), a_inv.astype(mixed_c)
-            d_n = jnp.einsum("ia,gja->gij", y.astype(mixed_c), lam)
-            d_n = 0.5 * (d_n + jnp.einsum("gia,ja->gij", kappa, g.astype(mixed_c)))
+            # dN^T, then Y^T = dN^T A^{-T}; tr(Y^2) = tr((Y^T)^2).
+            d_t = 0.5 * (
+                per_vector(lam, y.astype(mixed_c))
+                + jnp.swapaxes(per_vector(kappa, g.astype(mixed_c)), -1, -2)
+            )
             if symmetric:
-                d_n = 0.5 * (d_n + jnp.swapaxes(d_n, -1, -2))
-            yy = jnp.einsum("ij,gjk->gik", a_inv, d_n)
-            quad = quad + jnp.einsum("gik,gki->g", yy, yy).astype(acc)
+                d_t = 0.5 * (d_t + jnp.swapaxes(d_t, -1, -2))
+            n_vec, n_occ = lam.shape[:2]
+            y_t = (d_t.reshape(n_vec * n_occ, n_occ) @ a_inv.T).reshape(n_vec, n_occ, n_occ)
+            quad = quad + jnp.einsum("gik,gki->g", y_t, y_t).astype(acc)
             lin = lin + jnp.einsum("gja,ij,gia->g", kappa, a_inv, lam, optimize="optimal").astype(
                 acc
             )
@@ -407,14 +410,12 @@ def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, 
         lg1 = contract_half_rotated(rot, green, exchange=True)  # (g, o, o)
         lg = lg + jnp.trace(lg1, axis1=-2, axis2=-1)
         exchange = exchange + jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
-        gl_vir = _energy_gl_batched(green, vir, cfg)  # pyright: ignore[reportArgumentType]
-        gl = jnp.concatenate([jnp.swapaxes(lg1, -1, -2).astype(mixed_c), gl_vir], axis=-1)
-        q = jnp.einsum("giq,qa->gia", gl, _greenp(common.rvs[s]).astype(mixed_c))
-        zt = common.zts[s].astype(mixed_c)
-        tau = tau - jnp.einsum("gia,kia->gk", q, zt).astype(acc)
-        w = jnp.einsum("gik,gia->gka", lg1.astype(mixed_c), q)
-        g2 = g2 + jnp.einsum("gja,kja->gk", w, zt)
-        lams.append(-jnp.einsum("ij,gja->gia", occupied_block(trial, s).astype(mixed_c), q))
+        q, lam = q_and_lam(green, occupied_block(trial, s), common.rvs[s], lg1, vir, cfg)
+        # Q_s Zt_k,s^T for every kind k: tau_k gains -tr(Q_s Zt_k,s^T), g2_k <lg1_s, Q_s Zt_k,s^T>.
+        qzt = q_overlaps(q, common.zts[s].astype(mixed_c))
+        tau = tau - jnp.trace(qzt, axis1=1, axis2=3).astype(acc)
+        g2 = g2 + jnp.einsum("gij,gikj->gk", lg1.astype(mixed_c), qzt)
+        lams.append(lam)
 
     kappas = [apply_channel(trial, c, tuple(lams), real_dtype=mixed_r) for c in _STORED_CHANNELS]
     d_parts, m_parts = [], []
@@ -422,11 +423,12 @@ def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, 
         d_spin, m_spin = [], []
         for y, kappa, lam, g in zip(ys, kappa_pair, lams, common.gs):
             kappa = kappa.astype(mixed_c)
+            # dN^T before symmetrization.
             d_spin.append(
                 0.5
                 * (
-                    jnp.einsum("ia,gja->gij", y.astype(mixed_c), lam)
-                    + jnp.einsum("gia,ja->gij", kappa, g.astype(mixed_c))
+                    per_vector(lam, y.astype(mixed_c))
+                    + jnp.swapaxes(per_vector(kappa, g.astype(mixed_c)), -1, -2)
                 )
             )
             m_spin.append(jnp.einsum("gia,gja->gij", kappa, lam))
@@ -437,11 +439,12 @@ def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, 
     for slot, invs in zip(sc_all.SLOTS, common.a_invs):
         for s in range(2):
             a_inv = invs[s].astype(mixed_c)
-            d_n = sc_all.sum_parts([d_parts[0][s], d_parts[1][s]], slot.parts)
+            d_t = sc_all.sum_parts([d_parts[0][s], d_parts[1][s]], slot.parts)
             if slot.symmetric:
-                d_n = 0.5 * (d_n + jnp.swapaxes(d_n, -1, -2))
-            yy = jnp.einsum("ij,gjk->gik", a_inv, d_n)
-            quad[slot.kind] = quad[slot.kind] + jnp.einsum("gik,gki->g", yy, yy).astype(acc)
+                d_t = 0.5 * (d_t + jnp.swapaxes(d_t, -1, -2))
+            n_vec, n_occ = d_t.shape[:2]
+            y_t = (d_t.reshape(n_vec * n_occ, n_occ) @ a_inv.T).reshape(n_vec, n_occ, n_occ)
+            quad[slot.kind] = quad[slot.kind] + jnp.einsum("gik,gki->g", y_t, y_t).astype(acc)
             m = sc_all.sum_parts([m_parts[0][s], m_parts[1][s]], slot.parts)
             lin[slot.kind] = lin[slot.kind] + jnp.einsum("ji,gij->g", a_inv, m).astype(acc)
     lg = lg.astype(acc)[:, None]
