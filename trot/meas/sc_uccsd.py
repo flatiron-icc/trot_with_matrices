@@ -57,7 +57,9 @@ from ..trial.sc_uccsd import (
     principal_roots,
     virtual_part,
 )
-from ..trial.ucisd_modes import overlap_r as ucisd_overlap
+from ..trial.ucisd import overlap_r as ucisd_k_overlap
+from ..trial.ucisd_modes import UcisdModeTrial
+from ..trial.ucisd_modes import overlap_r as ucisd_mode_overlap
 from .chol_contract import contract_cholesky, contract_half_rotated
 from .chol_setup import transform_cholesky
 from .cisd_modes import CisdModePairSamplingCfg, CisdModePairTuningCfg
@@ -66,7 +68,14 @@ from .ptccsd_modes import PtccsdModePairSamplingCfg, PtccsdModePairTuningCfg
 from . import sc_all
 from .sc_ccsd import estimator_ops, guide_meas_ops, per_vector, q_and_lam, q_overlaps
 from .sc_common import ScCcsdMeasCfg, ScCtx, make_cfg
-from .ucisd import UcisdKEnergyCommon, UcisdMeasCfg, _ucisd_k_chol_terms, _ucisd_k_energy_common
+from .ucisd import (
+    UcisdKEnergyCommon,
+    UcisdMeasCfg,
+    _k_apply_realimag,
+    _k_quadratic_batched_realimag,
+    _ucisd_k_chol_terms,
+    _ucisd_k_energy_common,
+)
 from .ucisd import build_meas_ctx as build_ucisd_ctx
 from .ucisd_modes import _k_mode_apply_realimag, _k_mode_quadratic_batched_realimag
 
@@ -599,11 +608,19 @@ def _ucisd_ctx(h1_b, chol_b, lci1_a, lci1_b, n_occ: tuple[int, int], cfg: ScCcsd
     return SimpleNamespace(base=base, n_mode_chunks=1)
 
 
+def _ucisd_kernels(trial):
+    """Overlap, doubles application and quadratic of a UCISD mode or dense (K) trial."""
+    if isinstance(trial, UcisdModeTrial):
+        return ucisd_mode_overlap, _k_mode_apply_realimag, _k_mode_quadratic_batched_realimag
+    return ucisd_k_overlap, _k_apply_realimag, _k_quadratic_batched_realimag
+
+
 class UnrestrictedAllCisdModel(UnrestrictedAllModel):
     """The four kinds, PT2CCSD and UCISD (trial :class:`trot.meas.sc_all.ScAllCisdTrial`).
 
     UCISD is the column ``Omega_UCISD / s`` with energy ``E_UCISD``, its walker
-    part and per-vector terms those of :mod:`trot.meas.ucisd_modes`, which take
+    part and per-vector terms those of :mod:`trot.meas.ucisd` with the mode
+    (:mod:`trot.meas.ucisd_modes`) or dense doubles of the trial, which take
     restricted walkers; so is the reference walker that ranks the Cholesky
     vectors (the alpha reference orbitals). It stores ``L`` in the beta basis
     and both ``lci1`` tensors.
@@ -661,8 +678,9 @@ class UnrestrictedAllCisdModel(UnrestrictedAllModel):
             raise TypeError("The UCISD column of the all-kind estimator takes restricted walkers.")
         chol_b, lci1_a, lci1_b = meas_ctx.tensors[3:]
         ctx = _ucisd_ctx(meas_ctx.extras[2], chol_b, lci1_a, lci1_b, trial.cisd.nocc, meas_ctx.cfg)
-        cisd = _ucisd_k_energy_common(plain, ham_data, ctx, trial.cisd, _k_mode_apply_realimag)
-        ratio = ucisd_overlap(plain, trial.cisd) / reference_overlap_all(plain, trial.sc)
+        overlap, apply, _ = _ucisd_kernels(trial.cisd)
+        cisd = _ucisd_k_energy_common(plain, ham_data, ctx, trial.cisd, apply)
+        ratio = overlap(plain, trial.cisd) / reference_overlap_all(plain, trial.sc)
         energy = (cisd.base - ham_data.h0).astype(sc.h_t_base.dtype)
         n = sc_all.N_KINDS
         ratios = jnp.concatenate(
@@ -680,7 +698,7 @@ class UnrestrictedAllCisdModel(UnrestrictedAllModel):
         # The terms read only the (sampled) alpha-basis rows of the Hamiltonian.
         ham = cast(HamChol, SimpleNamespace(chol=chol_a))
         cisd = _ucisd_k_chol_terms(
-            common.cisd, ham, ctx, trial.cisd, _k_mode_quadratic_batched_realimag
+            common.cisd, ham, ctx, trial.cisd, _ucisd_kernels(trial.cisd)[2]
         ).astype(sc.dtype)
         n = sc_all.N_KINDS
         return jnp.concatenate([sc[:, :n], cisd[:, None], sc[:, n:]], axis=-1)

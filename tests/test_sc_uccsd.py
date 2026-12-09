@@ -1017,27 +1017,61 @@ def _ucisd_trial(data, sys):
     return make_ucisd_mode_trial_data(record, sys, mixed_precision=False)
 
 
-def _all_kind_ucisd_inputs():
+def _ucisd_dense_trial(data, sys):
+    """The dense (K) UCISD trial of the same amplitudes, as built without compression."""
+    from trot.trial.ucisd import make_ucisd_k_trial_data
+
+    t1a, t1b = data["t1a"], data["t1b"]
+
+    def same(t1):
+        return np.einsum("ia,jb->iajb", t1, t1) - np.einsum("ib,ja->iajb", t1, t1)
+
+    record = {
+        "mo_coeff_a": np.eye(sys.norb),
+        "mo_coeff_b": data["mo_coeff_b"],
+        "c1a": t1a,
+        "c1b": t1b,
+        "ci2aa": data["t2aa"] + same(t1a),
+        "ci2ab": data["t2ab"] + np.einsum("ia,jb->iajb", t1a, t1b),
+        "ci2bb": data["t2bb"] + same(t1b),
+    }
+    return make_ucisd_k_trial_data(record, sys)
+
+
+def _all_kind_ucisd_inputs(representation="modes"):
     norb, nocc, nchol = 8, (3, 2), 9
     nvir = (norb - nocc[0], norb - nocc[1])
     sys = System(norb=norb, nelec=nocc, walker_kind="restricted")
     ham = testing.make_random_ham_chol(jax.random.PRNGKey(4), norb=norb, n_chol=nchol)
     data = _random_u_data(7, norb, nocc, nvir)
+    if representation == "dense":
+        sc = make_sc_uccsd_trial_data(data, sys, kind="sc_ccsd_ns_ss")
+        return sys, ham, sc_all.ScAllCisdTrial(sc, _ucisd_dense_trial(data, sys))
     sc = _u_mode_trial(data, sys, "sc_ccsd_ns_ss")
     return sys, ham, sc_all.ScAllCisdTrial(sc, _ucisd_trial(data, sys))
 
 
-def test_all_kind_estimator_measures_ucisd():
+@pytest.mark.parametrize("representation", ["modes", "dense"])
+def test_all_kind_estimator_measures_ucisd(representation):
     """The UCISD column is the UCISD estimator's; the kinds' and PT2CCSD's are unchanged."""
+    from trot.meas.ucisd import make_ucisd_k_meas_ops
     from trot.meas.ucisd_modes import make_ucisd_mode_meas_ops
-    from trot.trial.ucisd_modes import overlap_r as ucisd_overlap
+    from trot.trial import ucisd as ucisd_trial
+    from trot.trial import ucisd_modes as ucisd_mode_trial
 
-    sys, ham, trial = _all_kind_ucisd_inputs()
+    sys, ham, trial = _all_kind_ucisd_inputs(representation)
     norb, nocc = sys.norb, sys.nelec
     ops = make_sc_uccsd_all_estimator_ops(sys, mixed_precision=False, cisd=True)
     plain = make_sc_uccsd_all_estimator_ops(sys, mixed_precision=False)
     assert ops.component_names == sc_all.component_names(cisd=True)
-    cisd_ops = make_ucisd_mode_meas_ops(sys, mixed_precision=False)
+    if representation == "dense":
+        cisd_ops, ucisd_overlap = (
+            make_ucisd_k_meas_ops(sys, mixed_precision=False),
+            ucisd_trial.overlap_r,
+        )
+    else:
+        cisd_ops = make_ucisd_mode_meas_ops(sys, mixed_precision=False)
+        ucisd_overlap = ucisd_mode_trial.overlap_r
     ctx, plain_ctx = ops.build_estimator_ctx(ham, trial), plain.build_estimator_ctx(ham, trial.sc)
     cisd_ctx = cisd_ops.build_meas_ctx(ham, trial.cisd)
     energy = cisd_ops.require_kernel(k_energy)

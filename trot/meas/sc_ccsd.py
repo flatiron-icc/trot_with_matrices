@@ -71,6 +71,7 @@ from . import sc_all, sc_common
 from .chol_contract import contract_cholesky, contract_half_rotated
 from .chol_setup import transform_cholesky
 from ..sharding import cholesky_model_mesh
+from ..trial.cisd_modes import CisdModeTrial
 from .cisd import CisdMeasCfg
 from .cisd_modes import (
     CisdModeEnergyCommon,
@@ -728,6 +729,11 @@ class RestrictedAllCisdModel(RestrictedAllModel):
     @staticmethod
     def added_tensors(ham_data: HamChol, trial: sc_all.ScAllCisdTrial):
         cisd = trial.cisd
+        if not isinstance(cisd, CisdModeTrial):
+            raise TypeError(
+                "The restricted CISD column needs a CISD mode trial, got "
+                f"{type(cisd).__name__}; build it with a positive compression tolerance."
+            )
         lci1 = _build_lci1(
             ham_data.chol,
             cisd.ci1,
