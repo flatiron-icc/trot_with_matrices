@@ -703,7 +703,7 @@ def _cisd_ctx(chol: jax.Array, lci1: jax.Array, cfg: ScCcsdMeasCfg, trial) -> Ci
         chol_head_indices=no_index,
         chol_tail_indices=no_index,
         chol_tail_prob=no_value,
-        # As make_cisd_mode_meas_ops: the mode products at the mixed dtypes too.
+        # As make_cisd_mode_meas_ops: the doubles at the mixed dtypes.
         cfg=CisdMeasCfg(
             memory_mode="high",
             mixed_real_dtype=cfg.mixed_real_dtype,
@@ -720,8 +720,9 @@ class RestrictedAllCisdModel(RestrictedAllModel):
     """The four kinds, PT2CCSD and CISD (trial :class:`trot.meas.sc_all.ScAllCisdTrial`).
 
     CISD is the column ``Omega_CISD / det(C^H W)^2`` with energy ``E_CISD``, its
-    walker part and per-vector terms those of :mod:`trot.meas.cisd_modes`. Its
-    reference is ``|HF>``: ``rot_chol`` is a slice of ``L`` and only ``lci1`` is stored.
+    walker part and per-vector terms those of :mod:`trot.meas.cisd_modes` (a CISD
+    mode trial). Its reference is ``|HF>``: ``rot_chol`` is a slice of ``L`` and
+    only ``lci1`` is stored.
     """
 
     base_model = RestrictedAllModel

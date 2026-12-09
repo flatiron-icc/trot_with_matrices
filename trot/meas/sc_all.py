@@ -17,18 +17,19 @@ per walker in ``PropState.branch``, by the step of a guide whose overlap forms
 them (``EstimatorOps.guide_branch``) or else by the mixed-estimator block, and
 their signs reach the component kernels through :class:`BranchedWalkers`.
 
-PT2CCSD shares the reference ``|Phi'> = exp(T1)|HF>`` and the doubles: its
-components ``[theta, electronic_0, h_t]`` (:mod:`trot.meas.ptccsd`) are the
-zeroth- and first-order terms in ``T2`` of the kinds' ``Omega / <phi|Phi'>``
-and ``(Omega / <phi|Phi'>) (E - h0)``, so they are formed from the same
-per-vector quantities with ``A = I``. The doubles are the stored channels,
+PT2CCSD shares the reference ``|Phi'> = exp(T1)|HF>`` and the doubles: of its
+components ``[theta, electronic_0, h_t]`` (:mod:`trot.meas.ptccsd`), ``theta``
+is the first-order term in ``T2`` of the kinds' ``Omega / <phi|Phi'>``, and
+``electronic_0`` and ``h_t`` the zeroth- and first-order terms of their
+``(Omega / <phi|Phi'>) (E - h0)``, so they are formed from the same per-vector
+quantities with ``A = I``. The doubles are the stored channels,
 ``K_ss + K_os``.
 
 CISD (the CISD trial of the same amplitudes, ``c1 = t1`` and ``c2 = t2 + t1 t1``,
 on ``|HF>``) has its own Green function and doubles: a model that measures it
 (trial :class:`ScAllCisdTrial`) adds the CISD walker part and per-vector terms
-of :mod:`trot.meas.cisd_modes` or :mod:`trot.meas.ucisd_modes` as one more
-column, with ratio ``Omega_CISD / <phi|Phi'>``.
+of :mod:`trot.meas.cisd_modes` (restricted) or :mod:`trot.meas.ucisd`
+(unrestricted) as one more column, with ratio ``Omega_CISD / <phi|Phi'>``.
 
 The estimator sums columns, each a walker-only part plus a sum of per-vector
 terms times a per-walker ratio: one per kind, with ratio ``Omega / <phi|Phi'>``,

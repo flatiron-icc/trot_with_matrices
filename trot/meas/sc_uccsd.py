@@ -596,7 +596,7 @@ def _ucisd_ctx(h1_b, chol_b, lci1_a, lci1_b, n_occ: tuple[int, int], cfg: ScCcsd
         rot_chol_b=chol_b[:, : n_occ[1], :],
         lci1_a=lci1_a,
         lci1_b=lci1_b,
-        # As make_ucisd_mode_meas_ops: the mode products at the mixed dtypes too.
+        # As make_ucisd_mode_meas_ops and make_ucisd_k_meas_ops: the doubles at the mixed dtypes.
         cfg=UcisdMeasCfg(
             memory_mode="high",
             mixed_real_dtype=cfg.mixed_real_dtype,
@@ -695,7 +695,7 @@ class UnrestrictedAllCisdModel(UnrestrictedAllModel):
         chol_a, chol_b, lci1_a, lci1_b = rows[4:]
         ctx = _ucisd_ctx(None, chol_b, lci1_a, lci1_b, trial.cisd.nocc, cfg)
         ctx.base.rot_chol_a = chol_a[:, : trial.cisd.nocc[0], :]
-        # The terms read only the (sampled) alpha-basis rows of the Hamiltonian.
+        # The terms read only the Hamiltonian's (sampled) Cholesky vectors, alpha basis.
         ham = cast(HamChol, SimpleNamespace(chol=chol_a))
         cisd = _ucisd_k_chol_terms(
             common.cisd, ham, ctx, trial.cisd, _ucisd_kernels(trial.cisd)[2]
