@@ -115,7 +115,8 @@ class Afqmc:
         Select e.g. guide="hf", estimator="cisd", or use estimator="guide" for
         the guide's own local energy. The SC-CCSD kinds ("sc_ccsd", "sc_ccsd_ns",
         "sc_ccsd_ss", "sc_ccsd_ns_ss") serve in either role, and estimator=
-        "sc_ccsd_all" measures all four. Both roles can also be built separately.
+        "sc_ccsd_all" measures all four and PT2CCSD (with CISD as well:
+        make_estimator(..., cisd=True)). Both roles can also be built separately.
     measure_guide_energy : bool, optional
         Measure the guide energy each block and use it for the population shift.
         Built-in projected estimators default to using their own block energy.

@@ -653,7 +653,7 @@ def retune_sampling(
     target_error: float | None = None,
     branched: bool = False,
 ) -> BlockComponentRetuneResult:
-    """Calibrate the four-kind sampler on exact population statistics and install it."""
+    """Calibrate the sampler of every column on exact population statistics and install it."""
     del equilibration_components, equilibration_weights, guide_meas_ctx
 
     def statistics(walkers, candidate):

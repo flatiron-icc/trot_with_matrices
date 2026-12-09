@@ -505,7 +505,7 @@ def make_sc_ccsd_estimator_ops(
 
 
 # ---------------------------------------------------------------------------
-# All four kinds from the stored K_ss and K_os (see trot.meas.sc_all)
+# All four kinds, PT2CCSD and CISD from the stored K_ss and K_os (see trot.meas.sc_all)
 # ---------------------------------------------------------------------------
 
 

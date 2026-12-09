@@ -332,7 +332,7 @@ def make_sc_uccsd_estimator_ops(
 
 
 # ---------------------------------------------------------------------------
-# All four kinds from the stored same- and opposite-spin channels (sc_all)
+# All four kinds, PT2CCSD and UCISD from the stored same- and opposite-spin channels (sc_all)
 # ---------------------------------------------------------------------------
 
 _STORED_CHANNELS = ("same", "opposite")

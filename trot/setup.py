@@ -400,7 +400,7 @@ def _assemble_job(
             pair_sampling=options.sample,
             walker_kind=sys.walker_kind,
             mixed_precision=mixed_precision,
-            # All four SC-CCSD kinds: the guide's kind controls the population.
+            # All four SC-CCSD kinds and PT2CCSD: the guide's kind controls the population.
             primary=_sc_primary(guide),
         )
     if projected is not None and measure_guide_energy is not None:
@@ -542,8 +542,9 @@ def setup(
     Use guide="hf" or estimator="cisd" to change either role, or supply
     objects from make_guide() and make_estimator(). estimator="guide" uses
     the selected guide's local energy. The SC-CCSD kinds serve in either role;
-    estimator="sc_ccsd_all" measures all four, controlling the shift with the
-    SC guide's kind (sc_ccsd for any other guide). Set measure_guide_energy=True
+    estimator="sc_ccsd_all" measures all four and PT2CCSD (CISD as well from
+    make_estimator(..., cisd=True)), controlling the shift with the SC guide's
+    kind (sc_ccsd for any other guide). Set measure_guide_energy=True
     to measure both energies and control the shift with the guide.
 
     For the compressed, pair-sampled CC workflow use setup(mycc, compression=0.01).
