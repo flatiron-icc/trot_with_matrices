@@ -1068,3 +1068,28 @@ def test_all_kind_estimator_measures_cisd():
         assert jnp.allclose(values[n : n + 2], expected, rtol=1e-10, atol=1e-10)
         energies = sc_all.kind_energies(ham.h0, values)
         assert abs(energies[sc_all.estimates(cisd=True).index("cisd")] - local) < 1e-10
+
+
+@pytest.mark.parametrize("guide", ["sc_ccsd_ns", "sc_ccsd_ns_ss"])
+def test_staged_run_measures_six_energies(water_ccsd, guide, tmp_path):
+    """make_estimator(..., cisd=True) on a staged archive, run as the W4-17 runner does."""
+    from trot.prop.types import QmcParams
+
+    path = tmp_path / "water.h5"
+    stage(water_ccsd, cache=path, guide=guide, estimator=sc_all.SC_CCSD_ALL, compression=0.05)
+    options = dict(compression=0.05, mixed_precision=False)
+    guide_role = make_guide(path, guide, pair_sampling=False, **options)
+    estimator = make_estimator(
+        path, sc_all.SC_CCSD_ALL, pair_sampling=True, primary=guide, cisd=True, **options
+    )
+    assert isinstance(estimator.data, sc_all.ScAllCisdTrial)
+    assert estimator.ops.component_names == sc_all.component_names(cisd=True)
+    assert estimator.ops.block_components is not None
+    params = QmcParams(dt=0.005, n_walkers=8, n_prop_steps=10, n_eql_blocks=2, n_blocks=4, seed=3)
+    job = setup(path, guide=guide_role, estimator=estimator, mixed_precision=False, params=params)
+    result = job.kernel()
+    kinds = sc_all.kind_results(result, float(np.asarray(job.ham_data.h0)))
+    assert tuple(kinds) == sc_all.estimates(cisd=True)
+    for value in kinds.values():
+        assert np.isfinite(value.mean_energy_ha)
+        assert abs(value.mean_energy_ha - water_ccsd.e_tot) < 0.1

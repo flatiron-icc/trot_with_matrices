@@ -368,6 +368,7 @@ def _sc_estimator(
     all_kinds = kind == SC_CCSD_ALL
     storage = "sc_ccsd_ns_ss" if all_kinds else kind
     trial_data = _sc_role_trial(sys, trial, prepared, storage, mixed_precision)
+    unrestricted = _sc_unrestricted(trial_data)
     if cisd_trial is not None:
         if not all_kinds:
             raise ValueError("Only the sc_ccsd_all estimator measures CISD alongside.")
@@ -380,7 +381,7 @@ def _sc_estimator(
         config=CisdPairSamplingConfig() if sample else None,
     )
     if all_kinds:
-        if _sc_unrestricted(trial_data):
+        if unrestricted:
             from ..meas.sc_uccsd import make_sc_uccsd_all_estimator_ops as make_all
         else:
             from ..meas.sc_ccsd import make_sc_ccsd_all_estimator_ops as make_all
@@ -393,7 +394,7 @@ def _sc_estimator(
             cisd=cisd_trial is not None,
         )
     else:
-        if _sc_unrestricted(trial_data):
+        if unrestricted:
             from ..meas.sc_uccsd import make_sc_uccsd_estimator_ops as make_ops
         else:
             from ..meas.sc_ccsd import make_sc_ccsd_estimator_ops as make_ops
