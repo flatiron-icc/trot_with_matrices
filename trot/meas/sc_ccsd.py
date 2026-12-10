@@ -1,7 +1,10 @@
 """Force bias and local energy of the restricted SC-CCSD trial.
 
-Notation follows :mod:`trot.trial.sc_ccsd`. For a one-body operator X acting on
-the walker, the draft's ``Y_c(X)`` reduces to ``A_c^{-1} dNt_c[X]`` with
+Notation follows :mod:`trot.trial.sc_ccsd`; further, ``C = mo_t`` with occupied
+rows ``C_occ``, ``R_v`` the virtual columns of ``R``, ``S_v`` the retained-virtual
+columns of the identity, and for a Cholesky vector ``L_g`` (symmetric, as ``h1``)
+``lg_g = tr(G L_g)`` and ``lg1_g = C^H L_g R^T``. For a one-body operator X acting
+on the walker, the draft's ``Y_c(X)`` reduces to ``A_c^{-1} dNt_c[X]`` with
 
     dNt_c[X] = 1/2 (z_c Lam[X]^T + (K_c Lam[X]) g^T),   Lam[X] = (G X (1 - G))[occ, vir],
 
@@ -21,21 +24,19 @@ Cholesky vector enter beyond the half rotation ``C^H L``. With ``Zt = C_occ^T Z`
       term_g = 2 lg_g^2 - tr(lg1_g^2) + 2 lg_g t_g + 2 tr(Q_g Zt^T lg1_g^T)
                + sum_c <K_c Lam_g, A_c^{-T} Lam_g> + t_g^2 / 2 - 2 sum_c tr(y_cg^2),
 
-  with ``t_g = -2 <Q_g, Zt>`` and ``y_cg = A_c^{-1} dNt_c[L_g]``. The one-body
-  ``-1/2 sum_g L_g L_g`` part of ``H_1`` cancels against the ``L G'' L`` term.
+  with ``t_g = -2 <Q_g, Zt>`` and ``y_cg = A_c^{-1} dNt_c[L_g]``.
 
 The expression equals ``[H acting on the walker inside Omega] / Omega``, so the
 force bias and energy follow from exact first and second derivatives of the
-trial overlap. Pair
-sampling, batching and sharding come from :mod:`trot.meas.sc_common`.
+trial overlap. Pair sampling, batching and sharding come from :mod:`trot.meas.sc_common`.
 
 Precision follows the CISD and PT-CCSD mode kernels: half rotations, the
-reference two-body energy and the occupied-space algebra keep input precision;
+reference two-body energy and the walker-level algebra keep input precision;
 the walker's own doubles applications project at the stored mode dtype and
 reconstruct in float64 (as :func:`trot.trial.cisd_modes.mode_apply`); the
-Cholesky products beyond the half rotation and the per-Cholesky doubles
-applications use ``mixed_real_dtype``. Compressed eigenvectors may be stored in
-float32.
+Cholesky products beyond the half rotation, the per-Cholesky doubles
+applications and the per-vector occupied-space algebra use the mixed dtypes.
+Compressed eigenvectors may be stored in float32.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ from ..trial.sc_ccsd import (
     reference_half_green,
 )
 from . import sc_all, sc_common
-from .chol_contract import contract_cholesky, contract_half_rotated
+from .chol_contract import contract_half_rotated
 from .chol_setup import transform_cholesky
 from ..sharding import cholesky_model_mesh
 from ..trial.cisd_modes import CisdModeTrial
@@ -100,7 +101,8 @@ __all__ = [
 
 
 class ScCcsdWalker(NamedTuple):
-    """Walker data shared by the overlap derivatives (full precision)."""
+    """Walker data shared by the overlap derivatives (input precision; the channel
+    applications as :func:`trot.trial.sc_ccsd.apply_channels` with ``real_dtype=None``)."""
 
     half_green: jax.Array  # R, (o, n)
     greenp_coeff: jax.Array  # P = [R_v; -I], (o + v, v)
@@ -147,21 +149,23 @@ def q_and_lam(green, cocc, r_v, lg1, vir_rows, cfg: ScCcsdMeasCfg):
     """``Q = (R L B) P`` and ``Lam = -C_occ Q`` for every supplied vector.
 
     ``green`` is the half Green function ``R`` (o, n), ``cocc`` is ``C_occ`` (o, o),
-    ``r_v`` the block ``R_v`` (o, v) of ``P = [R_v; -I]``, ``lg1`` the vectors'
-    (o, o) matrices and ``vir_rows`` the rows ``L[vir, :]`` of each vector
-    (g, v, n). With ``R L B = [lg1^T, R L[:, vir]]``,
+    or ``None`` when ``C_occ`` is the identity, ``r_v`` the block ``R_v`` (o, v) of
+    ``P = [R_v; -I]``, ``lg1`` the vectors' (o, o) matrices and ``vir_rows`` the
+    rows ``L[vir, :]`` of each vector (g, v, n). With ``R L B = [lg1^T, R L[:, vir]]``,
 
         Q = lg1^T R_v - R L[:, vir],   Lam = -(lg1 C_occ^T)^T R_v + (C_occ R) L[:, vir],
 
     where ``R L[:, vir]`` and ``(C_occ R) L[:, vir]`` come from one contraction
-    over the stacked rows ``[R; C_occ R]``. The unrestricted kernels pass each
+    over the stacked rows ``[R; C_occ R]``; with ``C_occ = I`` the contraction
+    covers ``R`` alone and ``Lam = -Q``. The unrestricted kernels pass each
     spin's ``R_s``, ``C_occ,s``, ``R_s V_s`` and rows ``V_s^T L``.
     """
     nocc = r_v.shape[0]
     mixed_c = cfg.mixed_complex_dtype
+    rows = green if cocc is None else jnp.concatenate([green, cocc.astype(green.dtype) @ green])
     # Same mixed-precision contraction as PT-CCSD; it reads only the dtypes of cfg.
     gl = _energy_gl_batched(
-        jnp.concatenate([green, cocc.astype(green.dtype) @ green]),
+        rows,
         vir_rows,
         cfg,  # pyright: ignore[reportArgumentType]
     ).astype(mixed_c)
@@ -169,6 +173,8 @@ def q_and_lam(green, cocc, r_v, lg1, vir_rows, cfg: ScCcsdMeasCfg):
     r_v = r_v.astype(mixed_c)
     lg1 = lg1.astype(mixed_c)
     q = jnp.einsum("gki,ka->gia", lg1, r_v) - gl[:, :nocc]
+    if cocc is None:
+        return q, -q
     lc = (lg1.reshape(n_vec * nocc, nocc) @ cocc.astype(mixed_c).T).reshape(n_vec, nocc, nocc)
     lam = gl[:, nocc:] - jnp.einsum("gki,ka->gia", lc, r_v)
     return q, lam
@@ -196,7 +202,7 @@ def _q_and_lam(common, lg1, chol, cfg: ScCcsdMeasCfg, trial: ScTrial):
     nocc, nvir = trial.nocc, trial.nvir
     return q_and_lam(
         common.half_green,
-        trial.mo_t.conj()[:nocc],
+        None if trial.occupied_identity else trial.mo_t.conj()[:nocc],
         common.greenp_coeff[:nocc],
         lg1,
         chol[:, nocc : nocc + nvir, :],
@@ -324,7 +330,7 @@ class RestrictedModel:
         b_wt = trial.mo_t.conj() @ weights[:, :nocc].T  # (n, o)
         b_wt = b_wt.at[nocc : nocc + nvir].add(weights[:, nocc:].T)
         rows = trial.reference_rows
-        correction = contract_cholesky(
+        correction = sc_common.force_bias_contract(
             ham_data.chol[:, :rows, :], b_wt[:rows] @ w.half_green, meas_ctx.cfg
         )
         return 2.0 * lg - 2.0 * correction.astype(lg.dtype)

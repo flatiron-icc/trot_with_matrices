@@ -195,12 +195,20 @@ def kind_energies(h0, components):
     <phi|Phi'>``, give ``h0 + mean(f (E - h0)) / mean(f)``; PT2CCSD's ``[theta,
     electronic_0, h_t]`` means combine as in
     :func:`trot.meas.ptccsd.combine_first_order_energy`.
+
+    Concrete inputs are combined with NumPy: the driver's error analyses call this
+    on host arrays for every block grouping, where eager ``jax.numpy`` dispatch
+    dominated the analysis time. Traced inputs use ``jax.numpy``.
     """
+    traced = isinstance(h0, jax.core.Tracer) or isinstance(components, jax.core.Tracer)
+    xp = jnp if traced else np
+    if not traced:
+        h0, components = np.asarray(h0), np.asarray(components)
     n_pairs = (components.shape[-1] - N_PT - 1) // 2
     pairs = components[..., : 2 * n_pairs].reshape(components.shape[:-1] + (n_pairs, 2))
     pt = components[..., 2 * n_pairs :]
     pt_energy = combine_first_order_energy(h0, pt[..., 1:] / pt[..., :1])
-    return jnp.concatenate([h0 + pairs[..., 1] / pairs[..., 0], pt_energy[..., None]], axis=-1)
+    return xp.concatenate([h0 + pairs[..., 1] / pairs[..., 0], pt_energy[..., None]], axis=-1)
 
 
 def combine_kind(h0, components, *, index: int):
@@ -284,7 +292,7 @@ def _walker_axis(walkers):
 def _head_moments(
     common, indices, ham_data, meas_ctx, trial_data, *, n_chunks, chol_batch_size, square
 ):
-    """Exact head sums and (if ``square``) squared magnitudes, both ``(n_walkers, n_kinds)``."""
+    """Exact head sums and (if ``square``) squared magnitudes, both ``(n_walkers, n_columns)``."""
     zero = jnp.zeros_like(common.h_t_base, dtype=jnp.complex128)
     zero_sq = jnp.zeros_like(jnp.real(common.h_t_base), dtype=jnp.float64)
     head_size = int(indices.shape[0])
@@ -394,7 +402,7 @@ def sample_block_components(
     """
     sampling = meas_ctx.component_sampling
     if sampling is None:
-        raise ValueError("Four-kind component sampling requires a component sampling config.")
+        raise ValueError("All-kind component sampling requires a component sampling config.")
     head_rms = sampling.walker_guide_policy == "head_rms"
     walkers = _walker_axis(walkers)
     n_walkers = int(walkers.shape[0])
@@ -775,8 +783,13 @@ def kind_results(
     weights = np.asarray(result.estimator_block_weights)
     components = np.asarray(result.estimator_block_components)
     out = {}
-    cisd = components.shape[1] == len(component_names(cisd=True))
-    for index, kind in enumerate(estimates(cisd)):
+    layouts = {len(component_names(cisd)): cisd for cisd in (False, True)}
+    if components.shape[1] not in layouts:
+        raise ValueError(
+            f"{components.shape[1]} components match neither layout of this estimator "
+            f"({sorted(layouts)})."
+        )
+    for index, kind in enumerate(estimates(layouts[components.shape[1]])):
         combine = partial(combine_kind, index=index)
         _, keep = component_estimator_outlier_mask(h0, weights, components, combine, zeta=zeta)
         analysis = _analyze_component_estimator_errors(

@@ -631,6 +631,8 @@ def make_estimator(
     With ``cisd`` it also measures the CISD trial of the same amplitudes, with
     modes at the same compression (:func:`trot.meas.sc_all.estimates`).
     """
+    if cisd and kind != SC_CCSD_ALL:
+        raise ValueError(f"cisd=True needs the {SC_CCSD_ALL!r} estimator, not {kind!r}.")
     mode_kind = "cisd" if kind == "ucisd" else kind
     policy = _CcOptions.resolve(
         _saved_cc_options(source),
@@ -650,6 +652,7 @@ def make_estimator(
             cisd_trial = make_guide(
                 source,
                 "cisd",
+                modes=modes,
                 compression=compression,
                 pair_sampling=False,
                 walker_kind=walker_kind,

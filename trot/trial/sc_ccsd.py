@@ -2,7 +2,7 @@
 
 The trial uses the inputs of the PT-CCSD estimator: the Thouless reference
 ``|Phi'> = exp(T1)|Phi>`` (``mo_t``) and the connected RCCSD doubles
-``t2[i, a, j, b] = tau_ij^ab``. For a walker ``|phi>`` with ``O = <Phi'|phi>`` and
+``t2[i, a, j, b]`` (the opposite-spin amplitudes, in (i, a, j, b) order). For a walker ``|phi>`` with ``O = <Phi'|phi>`` and
 the mixed Green function ``G = mo_t^* R``, ``R = (W (mo_t^H W)^{-1})^T``, let
 ``g = G[occ, vir]``.
 
@@ -49,7 +49,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -122,6 +122,12 @@ def factorize_sc_ccsd_modes(t2: np.ndarray, family: str, **options):
     return factorize_cisd_k_modes(amplitudes, **options)
 
 
+def occupied_is_identity(mo_t: np.ndarray) -> bool:
+    """Whether the occupied rows of ``mo_t`` are exactly the identity (a Thouless reference)."""
+    nocc = mo_t.shape[1]
+    return bool(np.array_equal(np.asarray(mo_t)[:nocc], np.eye(nocc)))
+
+
 def _reference_rows(mo_t: np.ndarray, nocc: int, nvir: int) -> int:
     """Leading orbital rows that can be nonzero in ``[mo_t^*, S_v]``."""
     retained = nocc + nvir
@@ -135,6 +141,7 @@ class _ScSpace:
     form: str
     spin_separated: bool
     reference_rows: int
+    occupied_identity: bool
 
     @property
     def nocc(self) -> int:
@@ -167,6 +174,7 @@ class ScCcsdTrial(_ScSpace):
 
     ``kernels[c]`` has shape ``(o_act * v, o_act * v)`` over active occupied and
     retained virtual pairs. Occupied rows ``[:ncore]`` carry no amplitudes.
+    ``occupied_identity`` records that ``mo_t[:nocc]`` is the identity.
     """
 
     mo_t: jax.Array
@@ -176,6 +184,7 @@ class ScCcsdTrial(_ScSpace):
     form: str = "symmetric"
     spin_separated: bool = False
     reference_rows: int = 0
+    occupied_identity: bool = False
 
     def __post_init__(self) -> None:
         self._validate_space()
@@ -185,14 +194,20 @@ class ScCcsdTrial(_ScSpace):
         return int(self.nocc - self.nocc_act)
 
     def tree_flatten(self):
-        aux = (self.nocc_act, self.nvir, self.form, self.spin_separated, self.reference_rows)
+        aux = (
+            self.nocc_act,
+            self.nvir,
+            self.form,
+            self.spin_separated,
+            self.reference_rows,
+            self.occupied_identity,
+        )
         return (self.mo_t, tuple(self.kernels)), aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
-        nocc_act, nvir, form, spin_separated, reference_rows = aux
         mo_t, kernels = children
-        return cls(mo_t, tuple(kernels), nocc_act, nvir, form, spin_separated, reference_rows)
+        return cls(mo_t, tuple(kernels), *aux)
 
 
 @tree_util.register_pytree_node_class
@@ -204,6 +219,7 @@ class ScCcsdModeTrial(_ScSpace):
     and spans every occupied row (trial-core rows are zero); ``eigenvalues[p]``
     has shape ``(r_p,)``. The spin-separated kinds apply ``modes[c]`` as channel
     ``c``; the combined kinds apply their sum as their single channel.
+    ``occupied_identity`` records that ``mo_t[:nocc]`` is the identity.
     """
 
     mo_t: jax.Array
@@ -213,6 +229,7 @@ class ScCcsdModeTrial(_ScSpace):
     spin_separated: bool = False
     reference_rows: int = 0
     n_mode_chunks: int = 1
+    occupied_identity: bool = False
 
     def __post_init__(self) -> None:
         self._validate_space()
@@ -234,22 +251,19 @@ class ScCcsdModeTrial(_ScSpace):
         return tuple(int(values.shape[0]) for values in self.eigenvalues)
 
     def tree_flatten(self):
-        aux = (self.form, self.spin_separated, self.reference_rows, self.n_mode_chunks)
+        aux = (
+            self.form,
+            self.spin_separated,
+            self.reference_rows,
+            self.n_mode_chunks,
+            self.occupied_identity,
+        )
         return (self.mo_t, tuple(self.eigenvalues), tuple(self.modes)), aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
-        form, spin_separated, reference_rows, n_mode_chunks = aux
         mo_t, eigenvalues, modes = children
-        return cls(
-            mo_t,
-            tuple(eigenvalues),
-            tuple(modes),
-            form,
-            spin_separated,
-            reference_rows,
-            n_mode_chunks,
-        )
+        return cls(mo_t, tuple(eigenvalues), tuple(modes), *aux)
 
 
 ScTrial = ScCcsdTrial | ScCcsdModeTrial
@@ -384,7 +398,7 @@ def occupied_virtual_green(trial: ScTrial, half_green: jax.Array) -> jax.Array:
 
 
 def amplitude_matrices(trial: ScTrial, g: jax.Array) -> tuple[list, list]:
-    """Return ``([z_c], [A_c])`` in full precision for ``g`` of shape ``(o, v)``.
+    """Return ``([z_c], [A_c])`` for ``g`` of shape ``(o, v)`` (:func:`apply_channels`, ``real_dtype=None``).
 
     ``z_c = K_c g`` (all occupied rows) and ``A_c = I + 2 Nt_c`` with
     ``Nt_c = 1/2 z_c g^T``, symmetrized for the symmetric forms.
@@ -465,6 +479,7 @@ def make_sc_ccsd_trial_data(
         form=form,
         spin_separated=spin_separated,
         reference_rows=_reference_rows(mo_t, mo_t.shape[1], nvir),
+        occupied_identity=occupied_is_identity(mo_t),
     )
 
 
@@ -512,6 +527,7 @@ def make_sc_ccsd_mode_trial_data(
         spin_separated=spin_separated,
         reference_rows=_reference_rows(mo_t, nocc, nvir),
         n_mode_chunks=int(n_mode_chunks),
+        occupied_identity=occupied_is_identity(mo_t),
     )
 
 
@@ -523,6 +539,3 @@ def make_sc_ccsd_trial_ops(sys: System) -> TrialOps:
     if sys.nup != sys.ndn:
         raise ValueError("Restricted SC-CCSD requires a closed-shell system (nup == ndn).")
     return TrialOps(overlap=overlap_r, get_rdm1=get_rdm1)
-
-
-SC_CCSD_REPRESENTATIONS = Literal["dense", "modes"]

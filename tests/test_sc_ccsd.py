@@ -131,6 +131,55 @@ def test_force_bias_and_energy_are_exact_overlap_derivatives(kind, core, outer):
         assert jnp.allclose(energy, e_ref, rtol=1e-10, atol=1e-10), (energy, e_ref)
 
 
+def test_general_occupied_block_energy_is_exact_overlap_derivative():
+    """Occupied orbitals rotated off the Thouless form use the general ``C_occ`` contraction."""
+    norb, nocc, nchol = 9, 4, 11
+    key = jax.random.PRNGKey(23)
+    sys = System(norb=norb, nelec=(nocc, nocc), walker_kind="restricted")
+    ham = testing.make_random_ham_chol(jax.random.fold_in(key, 1), norb=norb, n_chol=nchol)
+    data = _random_sc_data(jax.random.fold_in(key, 2), norb, nocc, outer=2)
+    rotation = np.eye(nocc) + 0.2 * np.asarray(
+        jax.random.normal(jax.random.fold_in(key, 3), (nocc, nocc))
+    )
+    data = {**data, "mo_t": data["mo_t"] @ rotation}
+    meas = make_sc_ccsd_meas_ops(sys, mixed_precision=False)
+    walker = testing.make_restricted_walker_near_ref(
+        jax.random.fold_in(key, 4), norb, nocc, mix=0.3
+    )
+    for kind in SC_CCSD_KINDS:
+        trial = make_sc_ccsd_trial_data(data, sys, kind=kind)
+        assert not trial.occupied_identity
+        _, e_ref = _overlap_derivatives(walker, ham, trial)
+        energy = meas.require_kernel(k_energy)(walker, ham, meas.build_meas_ctx(ham, trial), trial)
+        assert jnp.allclose(energy, e_ref, rtol=1e-10, atol=1e-10), (kind, energy, e_ref)
+
+
+@pytest.mark.parametrize("representation", ["dense", "modes"])
+def test_identity_occupied_block_shortcut_equals_the_general_contraction(representation):
+    """Thouless trials flag ``C_occ = I``; the shortcut gives the general path's values."""
+    sys, ham, data = _all_kind_inputs()
+    if representation == "dense":
+        stored = make_sc_ccsd_trial_data(data, sys, kind="sc_ccsd_ns_ss")
+    else:
+        stored = _mode_trial(data, sys, "sc_ccsd_ns_ss")
+    assert stored.occupied_identity
+    general = replace(stored, occupied_identity=False)
+    ops = make_sc_ccsd_all_estimator_ops(sys, mixed_precision=False)
+    meas = make_sc_ccsd_meas_ops(sys, mixed_precision=False)
+    for seed in (5, 6):
+        walker = _near_ref(seed, sys)
+        comps = [
+            ops.components(walker, ham, ops.build_estimator_ctx(ham, t), t)
+            for t in (stored, general)
+        ]
+        assert jnp.allclose(comps[0], comps[1], rtol=1e-12, atol=1e-12)
+        energies = [
+            meas.require_kernel(k_energy)(walker, ham, meas.build_meas_ctx(ham, t), t)
+            for t in (stored, general)
+        ]
+        assert abs(energies[0] - energies[1]) < 1e-12
+
+
 @pytest.mark.parametrize("kind", SC_CCSD_KINDS)
 def test_full_rank_modes_match_dense_trial(kind):
     """Retained eigenmodes reproduce the dense pair matrices; float32 modes stay close."""
@@ -320,6 +369,10 @@ def test_low_memory_initial_and_mixed_precision_energies(kind):
     e_high = energy(mixed_precision=False)
     e_low = energy(mixed_precision=False, memory_mode="low", chol_batch_size=5)
     e_init = energy(k_energy_init, mixed_precision=False)
+    # The force bias: one contraction (high) against batches of 5 of the 23 vectors (low).
+    fb_high = energy(k_force_bias, mixed_precision=False)
+    fb_low = energy(k_force_bias, mixed_precision=False, memory_mode="low", chol_batch_size=5)
+    assert jnp.allclose(fb_low, fb_high, rtol=1e-12, atol=1e-12)
     # GPUs run float32 matmuls at a reduced default precision (trot's documented
     # policy). Compare the mixed dtype path itself at full float32 precision.
     with jax.default_matmul_precision("highest"):

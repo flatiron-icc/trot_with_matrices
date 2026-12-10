@@ -51,6 +51,7 @@ from ..core.ops import (
 )
 from ..ham.chol import HamChol
 from ..sharding import cholesky_model_mesh
+from .chol_contract import contract_cholesky
 from . import _pt_pair_sampling as pt_sampling
 from .cisd_modes import (
     CisdModePairSamplingCfg,
@@ -81,6 +82,19 @@ SC_CFG_ATTR = "_sc_ccsd_meas_cfg"
 
 # Memory mode, Cholesky batch size, mixed dtypes and the model mesh.
 ScCcsdMeasCfg = PtuccsdMeasCfg
+
+
+def force_bias_contract(chol: jax.Array, matrix: jax.Array, cfg: ScCcsdMeasCfg) -> jax.Array:
+    """``L_g : M`` for every Cholesky vector, for the force bias.
+
+    In high-memory mode one contraction over all vectors, as the CISD guide's
+    :func:`trot.meas.cisd._force_bias_chol_contract_high_realimag`; in low-memory
+    mode batches of ``cfg.chol_batch_size`` vectors (:func:`contract_cholesky`).
+    """
+    if cfg.memory_mode == "high":
+        cfg = replace(cfg, chol_batch_size=max(cfg.chol_batch_size, int(chol.shape[0])))
+    return contract_cholesky(chol, matrix, cfg)
+
 
 # The projected estimator reuses the PT-CCSD component layout and machinery
 # with theta = electronic_0 = 0: combine_first_order_energy then returns

@@ -20,8 +20,8 @@ for the symmetric forms), the energy term is
 
 with ``lg1_s = C_s^H L R_s^T``, ``Q_s = R_s L B_s P_s`` and ``Zt_s = C_occ,s^T Z_s``.
 For alpha = beta this is the restricted kernel. Only the rows ``B_s^T L`` of
-each Cholesky vector enter; the alpha rows are the half-rotated vectors and a
-slice of ``L``, and only the beta rows are stored rotated. The kernels are
+each Cholesky vector enter: ``C_a^H L``, ``C_b^H L`` and ``V_b^T L`` are stored,
+and the alpha virtual rows are a slice of ``L``. The kernels are
 derivatives of ``ln Omega`` and do not depend on the square-root branch.
 Pair sampling, batching and sharding come from :mod:`trot.meas.sc_common`.
 """
@@ -60,14 +60,14 @@ from ..trial.sc_uccsd import (
 from ..trial.ucisd import overlap_r as ucisd_k_overlap
 from ..trial.ucisd_modes import UcisdModeTrial
 from ..trial.ucisd_modes import overlap_r as ucisd_mode_overlap
-from .chol_contract import contract_cholesky, contract_half_rotated
+from .chol_contract import contract_half_rotated
 from .chol_setup import transform_cholesky
 from .cisd_modes import CisdModePairSamplingCfg, CisdModePairTuningCfg
 from .pair_sampling import InitialSampling
 from .ptccsd_modes import PtccsdModePairSamplingCfg, PtccsdModePairTuningCfg
 from . import sc_all
 from .sc_ccsd import estimator_ops, guide_meas_ops, per_vector, q_and_lam, q_overlaps
-from .sc_common import ScCcsdMeasCfg, ScCtx, make_cfg
+from .sc_common import ScCcsdMeasCfg, ScCtx, force_bias_contract, make_cfg
 from .ucisd import (
     UcisdKEnergyCommon,
     UcisdMeasCfg,
@@ -93,6 +93,11 @@ class ScUccsdCommon(NamedTuple):
     electronic_0_base: jax.Array  # zero: PT component layout
     h_t_base: jax.Array  # walker-only electronic energy
     base: jax.Array  # h0 + h_t_base
+
+
+def _contraction_block(trial: ScUTrial, spin: int) -> jax.Array | None:
+    """``C_occ,s`` for :func:`q_and_lam`, or ``None`` when it is the identity."""
+    return None if trial.occupied_identity else occupied_block(trial, spin)
 
 
 def _greenp(rv: jax.Array) -> jax.Array:
@@ -131,7 +136,7 @@ def sc_uccsd_chol_terms(common: ScUccsdCommon, rows, cfg: ScCcsdMeasCfg, trial: 
         lg1 = contract_half_rotated(rot, green, exchange=True)  # (g, o, o)
         lg = lg + jnp.trace(lg1, axis1=-2, axis2=-1)
         exchange = exchange + jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
-        q, lam = q_and_lam(green, occupied_block(trial, s), common.rvs[s], lg1, vir, cfg)
+        q, lam = q_and_lam(green, _contraction_block(trial, s), common.rvs[s], lg1, vir, cfg)
         # Q_s Zt_s^T: tau gains -tr(Q_s Zt_s^T) = <Lam_s, Z_s>, g2 gains <lg1_s, Q_s Zt_s^T>.
         qzt = q_overlaps(q, common.zts[s].astype(mixed_c)[None])[:, :, 0]
         tau = tau - jnp.trace(qzt, axis1=-2, axis2=-1).astype(acc)
@@ -258,14 +263,14 @@ class UnrestrictedModel:
             for s, c in enumerate(occupied_orbitals(trial)):
                 b = jnp.hstack([c.conj(), virtual_part(trial, s, eye)])  # (n, o + v)
                 spin_sum = spin_sum + (b @ left[s]) @ greens[s]
-            correction = contract_cholesky(ham_data.chol, spin_sum, cfg)
+            correction = force_bias_contract(ham_data.chol, spin_sum, cfg)
         else:
             correction: Any = 0.0
             for s in range(2):
                 noc = greens[s].shape[0]
                 weights = left[s] @ greens[s]  # (o + v, n)
-                correction = correction + contract_cholesky(rows[2 * s], weights[:noc], cfg)
-                correction = correction + contract_cholesky(rows[2 * s + 1], weights[noc:], cfg)
+                correction = correction + force_bias_contract(rows[2 * s], weights[:noc], cfg)
+                correction = correction + force_bias_contract(rows[2 * s + 1], weights[noc:], cfg)
         return lg - correction.astype(lg.dtype), principal_roots(mats)
 
     @staticmethod
@@ -497,7 +502,7 @@ def sc_uccsd_all_chol_terms(common: ScUccsdAllCommon, rows, cfg: ScCcsdMeasCfg, 
         lg1 = contract_half_rotated(rot, green, exchange=True)  # (g, o, o)
         lg = lg + jnp.trace(lg1, axis1=-2, axis2=-1)
         exchange = exchange + jnp.sum(lg1 * jnp.swapaxes(lg1, -1, -2), axis=(-1, -2))
-        q, lam = q_and_lam(green, occupied_block(trial, s), common.rvs[s], lg1, vir, cfg)
+        q, lam = q_and_lam(green, _contraction_block(trial, s), common.rvs[s], lg1, vir, cfg)
         # Q_s Zt_k,s^T for every row k: tau_k gains -tr(Q_s Zt_k,s^T), g2_k <lg1_s, Q_s Zt_k,s^T>.
         qzt = q_overlaps(q, common.zts[s].astype(mixed_c))
         tau = tau - jnp.trace(qzt, axis1=1, axis2=3).astype(acc)

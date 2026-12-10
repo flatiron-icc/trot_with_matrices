@@ -57,7 +57,7 @@ from ..core.system import System
 from .ptuccsd import get_rdm1 as _projector_rdm1
 from .ptuccsd import thouless_mo_from_t1
 from .ptuccsd_modes import factorize_t2_modes
-from .sc_ccsd import SC_CCSD_FORMS, _real_linear, modes_apply
+from .sc_ccsd import SC_CCSD_FORMS, _real_linear, modes_apply, occupied_is_identity
 
 _CHANNELS = {False: ("full",), True: ("same", "opposite")}
 # Archive families of the stored same- and opposite-spin operators, in storage
@@ -87,7 +87,8 @@ class ScUccsdTrial:
     ``mo_t_a`` / ``mo_t_b`` are the Thouless occupied orbitals in the alpha /
     beta MO basis; ``mo_coeff_b`` holds the beta MOs in the alpha basis.
     ``taa``, ``tab`` and ``tbb`` are the pair matrices over occupied times
-    retained-virtual pairs of each spin.
+    retained-virtual pairs of each spin. ``occupied_identity`` records that the
+    occupied rows of both ``mo_t_a`` and ``mo_t_b`` are the identity.
     """
 
     mo_t_a: jax.Array
@@ -99,6 +100,7 @@ class ScUccsdTrial:
     nvir: tuple[int, int]
     form: str = "symmetric"
     spin_separated: bool = False
+    occupied_identity: bool = False
 
     def __post_init__(self) -> None:
         if self.form not in ("symmetric", "asymmetric"):
@@ -125,7 +127,7 @@ class ScUccsdTrial:
 
     def tree_flatten(self):
         children = (self.mo_t_a, self.mo_t_b, self.mo_coeff_b, self.taa, self.tab, self.tbb)
-        return children, (self.nvir, self.form, self.spin_separated)
+        return children, (self.nvir, self.form, self.spin_separated, self.occupied_identity)
 
     @classmethod
     def tree_unflatten(cls, aux, children):
@@ -140,6 +142,7 @@ class ScUccsdModeTrial:
     ``modes[p]`` (``p = 0, 1``: same-, opposite-spin) has shape ``(r_p, o_a v_a +
     o_b v_b)`` over the concatenated alpha and beta pairs; ``eigenvalues[p]``
     stays in float64. The full channel of the combined kinds applies both.
+    ``occupied_identity`` is as for :class:`ScUccsdTrial`.
     """
 
     mo_t_a: jax.Array
@@ -151,6 +154,7 @@ class ScUccsdModeTrial:
     form: str = "symmetric"
     spin_separated: bool = False
     n_mode_chunks: int = 1
+    occupied_identity: bool = False
 
     nocc = ScUccsdTrial.nocc
     norb = ScUccsdTrial.norb
@@ -164,7 +168,14 @@ class ScUccsdModeTrial:
 
     def tree_flatten(self):
         children = (self.mo_t_a, self.mo_t_b, self.mo_coeff_b, self.eigenvalues, self.modes)
-        return children, (self.nvir, self.form, self.spin_separated, self.n_mode_chunks)
+        aux = (
+            self.nvir,
+            self.form,
+            self.spin_separated,
+            self.n_mode_chunks,
+            self.occupied_identity,
+        )
+        return children, aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
@@ -418,6 +429,7 @@ def make_sc_uccsd_trial_data(
         nvir=(int(nva), int(nvb)),
         form=form,
         spin_separated=spin_separated,
+        occupied_identity=all(occupied_is_identity(mo) for mo in mos),
     )
 
 
@@ -464,9 +476,11 @@ def make_sc_uccsd_mode_trial_data(
             raise ValueError(f"Combined modes of shape {modes.shape} do not fit the pair spaces.")
         values.append(jnp.asarray(np.asarray(record["eigenvalues"]), dtype=jnp.float64))
         vectors.append(jnp.asarray(modes, dtype=mode_dtype))
+    mo_t_a = np.asarray(thouless_mo_from_t1(jnp.asarray(t1[0]), norb))
+    mo_t_b = np.asarray(thouless_mo_from_t1(jnp.asarray(t1[1]), norb))
     return ScUccsdModeTrial(
-        mo_t_a=thouless_mo_from_t1(jnp.asarray(t1[0]), norb),
-        mo_t_b=thouless_mo_from_t1(jnp.asarray(t1[1]), norb),
+        mo_t_a=jnp.asarray(mo_t_a),
+        mo_t_b=jnp.asarray(mo_t_b),
         mo_coeff_b=jnp.asarray(mo_coeff_b),
         eigenvalues=tuple(values),
         modes=tuple(vectors),
@@ -474,6 +488,7 @@ def make_sc_uccsd_mode_trial_data(
         form=form,
         spin_separated=spin_separated,
         n_mode_chunks=int(n_mode_chunks),
+        occupied_identity=occupied_is_identity(mo_t_a) and occupied_is_identity(mo_t_b),
     )
 
 

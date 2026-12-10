@@ -3,6 +3,7 @@ from trot import config
 # Use a GPU when one is visible; otherwise fall back to the CPU.
 config.configure_once()
 
+from dataclasses import replace
 from functools import partial
 
 import jax
@@ -114,6 +115,76 @@ def test_force_bias_and_energy_are_exact_overlap_derivatives(kind, walker_kind, 
         energy = meas.require_kernel(k_energy)(walker, ham, ctx, trial)
         assert jnp.allclose(fb, fb_ref, rtol=1e-10, atol=1e-10), jnp.max(jnp.abs(fb - fb_ref))
         assert jnp.allclose(energy, e_ref, rtol=1e-10, atol=1e-10), (energy, e_ref)
+
+
+@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
+def test_general_occupied_blocks_energy_is_exact_overlap_derivative(walker_kind):
+    """Occupied orbitals rotated off the Thouless form use the general ``C_occ,s`` contraction."""
+    norb, nocc, nvir, nchol = 8, (3, 2), (4, 5), 9
+    sys = System(norb=norb, nelec=nocc, walker_kind=walker_kind)
+    ham = testing.make_random_ham_chol(jax.random.PRNGKey(4), norb=norb, n_chol=nchol)
+    data = _random_u_data(7, norb, nocc, nvir)
+    rng = np.random.default_rng(31)
+    for spin, o in zip("ab", nocc):
+        mo_t = np.asarray(scu.thouless_mo_from_t1(jnp.asarray(data["t1" + spin]), norb))
+        data["mo_t_" + spin] = mo_t @ (np.eye(o) + 0.2 * rng.normal(size=(o, o)))
+    meas = make_sc_uccsd_meas_ops(sys, mixed_precision=False)
+    walker = _walker(11, norb, nocc, walker_kind)
+    for kind in SC_CCSD_KINDS:
+        trial = make_sc_uccsd_trial_data(data, sys, kind=kind)
+        assert not trial.occupied_identity
+        _, e_ref = _overlap_derivatives(walker, ham, trial, scu.overlap)
+        energy = meas.require_kernel(k_energy)(walker, ham, meas.build_meas_ctx(ham, trial), trial)
+        assert jnp.allclose(energy, e_ref, rtol=1e-10, atol=1e-10), (kind, energy, e_ref)
+
+
+@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
+@pytest.mark.parametrize("representation", ["dense", "modes"])
+def test_identity_occupied_blocks_shortcut_equals_the_general_contraction(
+    representation, walker_kind
+):
+    """Thouless trials flag ``C_occ,s = I``; the shortcut gives the general path's values."""
+    norb, nocc, nvir, nchol = 8, (3, 2), (4, 5), 9
+    sys = System(norb=norb, nelec=nocc, walker_kind=walker_kind)
+    ham = testing.make_random_ham_chol(jax.random.PRNGKey(4), norb=norb, n_chol=nchol)
+    data = _random_u_data(7, norb, nocc, nvir)
+    if representation == "dense":
+        stored = make_sc_uccsd_trial_data(data, sys, kind="sc_ccsd_ns_ss")
+    else:
+        stored = _u_mode_trial(data, sys, "sc_ccsd_ns_ss")
+    assert stored.occupied_identity
+    general = replace(stored, occupied_identity=False)
+    ops = make_sc_uccsd_all_estimator_ops(sys, mixed_precision=False)
+    meas = make_sc_uccsd_meas_ops(sys, mixed_precision=False)
+    for seed in (16, 17):
+        walker = _walker(seed, norb, nocc, walker_kind)
+        comps = [
+            ops.components(walker, ham, ops.build_estimator_ctx(ham, t), t)
+            for t in (stored, general)
+        ]
+        assert jnp.allclose(comps[0], comps[1], rtol=1e-12, atol=1e-12)
+        energies = [
+            meas.require_kernel(k_energy)(walker, ham, meas.build_meas_ctx(ham, t), t)
+            for t in (stored, general)
+        ]
+        assert abs(energies[0] - energies[1]) < 1e-12
+
+
+@pytest.mark.parametrize("nvir", [(4, 5), (1, 1)])
+def test_force_bias_is_the_same_in_both_memory_modes(nvir):
+    """One contraction (high) against batches of 5 of the 23 vectors (low), in both
+    force-bias branches: (4, 5) contracts the full L, (1, 1) the stored per-spin rows."""
+    norb, nocc, nchol = 8, (3, 2), 23
+    sys = System(norb=norb, nelec=nocc, walker_kind="unrestricted")
+    ham = testing.make_random_ham_chol(jax.random.PRNGKey(5), norb=norb, n_chol=nchol)
+    trial = make_sc_uccsd_trial_data(_random_u_data(8, norb, nocc, nvir), sys, kind="sc_ccsd_ns")
+    walker = _walker(13, norb, nocc, "unrestricted")
+    values = []
+    for options in ({}, {"memory_mode": "low", "chol_batch_size": 5}):
+        meas = make_sc_uccsd_meas_ops(sys, mixed_precision=False, **options)
+        ctx = meas.build_meas_ctx(ham, trial)
+        values.append(meas.require_kernel(k_force_bias)(walker, ham, ctx, trial))
+    assert jnp.allclose(values[1], values[0], rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("kind", SC_CCSD_KINDS)
@@ -290,8 +361,6 @@ def test_estimator_overlap_of_the_guide_kind_equals_the_continued_guide(walker_k
 
 def test_step_uses_the_continued_walker_and_overlap():
     """The propagation step takes both outputs of ``MeasOps.overlap_continued``."""
-    from dataclasses import replace
-
     from trot.prop.afqmc import make_prop_ops
     from trot.prop.types import QmcParams
 
@@ -623,8 +692,6 @@ def test_afqmc_runs_with_unrestricted_sc_ccsd_roles(
 
 @pytest.mark.parametrize("kind", ["sc_ccsd", "sc_ccsd_ns_ss"])
 def test_chunked_unrestricted_modes_equal_unchunked(kind):
-    from dataclasses import replace
-
     norb, nocc, nvir, nchol = 8, (3, 2), (4, 5), 9
     sys = System(norb=norb, nelec=nocc, walker_kind="unrestricted")
     ham = testing.make_random_ham_chol(jax.random.PRNGKey(4), norb=norb, n_chol=nchol)
