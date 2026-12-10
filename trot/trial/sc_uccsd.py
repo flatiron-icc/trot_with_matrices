@@ -334,23 +334,27 @@ def _absorb_sign(walker, trial: ScUTrial, sign: jax.Array):
 
 
 def continue_overlap(walker_new, s_new, q_new, roots_old, trial: ScUTrial):
-    """``walker_new`` with the branch sign absorbed, and its continued overlap.
+    """``(walker_new', overlap, sign)``: the continued overlap with its sign absorbed.
 
     ``q_new`` are the new walker's principal roots and ``roots_old`` the old
     walker's; a root whose ratio ``q_new / q_old`` has a negative real part
-    changes sign, so the overlap is ``+-s_new prod q_new``.
+    changes sign, so the overlap is ``sign s_new prod q_new`` with ``sign = +-1``.
+    ``walker_new'`` is ``walker_new`` rescaled so that its reference overlap is
+    ``sign s_new``: its principal overlap is the continued one. Every other
+    overlap of ``walker_new'`` carries ``sign`` too (``PropState.guide_sign``).
     """
     flips = jnp.sum(jnp.real(q_new / roots_old) < 0.0)
     sign = jnp.where(flips % 2 == 1, -1.0, 1.0)
-    return _absorb_sign(walker_new, trial, sign), sign * s_new * jnp.prod(q_new)
+    overlap = sign * s_new * jnp.prod(q_new)
+    return _absorb_sign(walker_new, trial, sign), overlap, sign
 
 
 def overlap_continued(walker_new, roots_old, trial_data: ScUTrial):
     """Continue the square roots to ``walker_new`` from the old walker's principal roots.
 
     ``roots_old`` comes with the old walker's force bias. Returns ``walker_new``
-    with the branch sign absorbed and its overlap, so that ``overlap(walker) /
-    overlap(walker_old)`` is the continued step ratio.
+    with the branch sign absorbed, its overlap and the sign (:func:`continue_overlap`),
+    so that ``overlap(walker) / overlap(walker_old)`` is the continued step ratio.
     """
     s_new, q_new = overlap_factors(walker_new, trial_data)
     return continue_overlap(walker_new, s_new, q_new, roots_old, trial_data)

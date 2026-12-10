@@ -726,6 +726,9 @@ def retune_pair_sampling(
             n_chunks=n_chunks,
             in_axes=(0, None),
         )(state.walkers, trial_data)
+        if getattr(state, "guide_sign", None) is not None:
+            # The stored walkers carry the continued guide's absorbed branch signs.
+            reference_overlaps = reference_overlaps / state.guide_sign
         overlap_ratio = reference_overlaps / guide_overlaps
         candidate_weights = jnp.where(
             jnp.isfinite(overlap_ratio),

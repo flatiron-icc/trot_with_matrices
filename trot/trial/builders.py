@@ -176,6 +176,8 @@ class Guide:
             component_names=("energy",),
             use_for_population_control=True,
             build_estimator_ctx=self.meas_ops.build_meas_ctx,
+            # A continued guide's own overlap already carries its absorbed signs.
+            is_guide_overlap=self.meas_ops.overlap_continued is not None,
         )
         return Estimator(self.data, ops, self.kind, self.system)
 

@@ -187,14 +187,8 @@ def _loop_walkers(y0, d, rho, phis, norb, nocc, walker_kind):
     return walkers
 
 
-@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
-def test_continued_roots_follow_the_monodromy_of_a_closed_walker_loop(walker_kind):
-    """Around a closed loop each root returns multiplied by (-1)^(winding of det A).
-
-    The continued overlap is continuous along the loop, the absorbed branch sign
-    leaves the stored walker's (principal) overlap equal to the continued value,
-    and after the loop it differs from the start by the product of those signs.
-    """
+def _odd_winding_loop(walker_kind):
+    """A closed walker loop around which the dets A wind an odd total number of times."""
     norb, nocc, nvir = 6, (2, 1), (4, 4)
     data = _random_u_data(3, norb, nocc, nvir, t1_scale=0.0, t2_scale=0.6)
     data["mo_coeff_b"] = np.eye(norb)
@@ -212,28 +206,39 @@ def test_continued_roots_follow_the_monodromy_of_a_closed_walker_loop(walker_kin
         steps = np.abs(np.diff(np.angle(dets), axis=0))
         steps = np.minimum(steps, 2 * np.pi - steps)
         if int(windings.sum()) % 2 == 1 and steps.max() < 0.5:
-            break
-    else:
-        pytest.fail("no loop with odd total winding found")
+            return trial, walkers, factors
+    pytest.fail("no loop with odd total winding found")
 
-    def column_scale(stored, path):
-        first = stored[0] if isinstance(stored, tuple) else stored
-        reference = path[0] if isinstance(path, tuple) else path
-        return first[0, 0] / reference[0, 0]
 
-    def rescale(path, factor):
-        if isinstance(path, tuple):
-            return (path[0].at[:, 0].multiply(factor), path[1])
-        return path.at[:, 0].multiply(factor)
+def _column_scale(stored, path):
+    first = stored[0] if isinstance(stored, tuple) else stored
+    reference = path[0] if isinstance(path, tuple) else path
+    return first[0, 0] / reference[0, 0]
 
+
+def _rescale(path, factor):
+    if isinstance(path, tuple):
+        return (path[0].at[:, 0].multiply(factor), path[1])
+    return path.at[:, 0].multiply(factor)
+
+
+@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
+def test_continued_roots_follow_the_monodromy_of_a_closed_walker_loop(walker_kind):
+    """Around a closed loop each root returns multiplied by (-1)^(winding of det A).
+
+    The continued overlap is continuous along the loop, the absorbed branch sign
+    leaves the stored walker's (principal) overlap equal to the continued value,
+    and after the loop it differs from the start by the product of those signs.
+    """
+    trial, walkers, factors = _odd_winding_loop(walker_kind)
     principal = np.array([complex(s * jnp.prod(q)) for s, q in factors])
     stored, value = walkers[0], complex(scu.overlap(walkers[0], trial))
     continued = [value]
     for path_old, path_new in zip(walkers[:-1], walkers[1:]):
         # Propagation acts on the stored walker, so it keeps the absorbed rescaling.
-        walker_new = rescale(path_new, column_scale(stored, path_old))
+        walker_new = _rescale(path_new, _column_scale(stored, path_old))
         roots_old = scu.overlap_factors(stored, trial)[1]
-        stored, value = scu.overlap_continued(walker_new, roots_old, trial)
+        stored, value, _ = scu.overlap_continued(walker_new, roots_old, trial)
         value = complex(value)
         assert abs(complex(scu.overlap(stored, trial)) / value - 1) < 1e-10
         continued.append(value)
@@ -244,6 +249,43 @@ def test_continued_roots_follow_the_monodromy_of_a_closed_walker_loop(walker_kin
     assert np.max(np.abs(np.angle(principal[1:] / principal[:-1]))) > np.pi / 2
     assert abs(principal[-1] / principal[0] - 1) < 1e-10
     assert abs(continued[-1] / continued[0] + 1) < 1e-10
+
+
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
+def test_estimator_overlap_of_the_guide_kind_equals_the_continued_guide(walker_kind, shared):
+    """With the accumulated guide sign, the estimator reproduces its guide's overlap.
+
+    Around a loop on which roots change sign, the stored walker absorbs the
+    guide's branch signs; the four-kind estimator's overlap of the guide's own
+    kind, ``reference / guide_sign * ratio``, must equal the guide's overlap at
+    every step (it is -1 times it at the steps after an odd number of flips
+    without the sign).
+    """
+    from trot.meas import sc_uccsd as scu_meas
+
+    trial, walkers, _ = _odd_winding_loop(walker_kind)
+    kind = SC_CCSD_KINDS.index(trial.kind)
+    stored = walkers[0]
+    branch = all_principal_roots(stored, trial)
+    guide_sign, flipped = 1.0, 0
+    for path_old, path_new in zip(walkers[:-1], walkers[1:]):
+        walker_new = _rescale(path_new, _column_scale(stored, path_old))
+        roots_old = scu.overlap_factors(stored, trial)[1]
+        if shared:
+            stored, guide, sign, branch = scu_meas.overlap_continued_branch(
+                walker_new, roots_old, branch, trial
+            )
+        else:  # as the mixed-estimator block continues the estimator's roots
+            stored, guide, sign = scu.overlap_continued(walker_new, roots_old, trial)
+            roots = all_principal_roots(stored, trial)
+            branch = jnp.where(jnp.real(roots / branch) < 0.0, -roots, roots)
+        guide_sign *= float(sign)
+        flipped += guide_sign < 0
+        ratios = scu_meas._all_walker_terms(sc_all.BranchedWalkers(stored, branch), trial)[-1]
+        estimator = reference_overlap_all(stored, trial) / guide_sign * ratios[kind]
+        assert abs(complex(estimator) / complex(guide) - 1) < 1e-10
+    assert flipped > 0  # the loop exercises the sign
 
 
 def test_step_uses_the_continued_walker_and_overlap():
@@ -262,8 +304,8 @@ def test_step_uses_the_continued_walker_and_overlap():
 
     def spy(walker_new, roots_old, trial_data):
         calls.append(1)
-        walker, value = scu.overlap_continued(walker_new, roots_old, trial_data)
-        return (walker[0].at[:, 0].multiply(-1.0), walker[1]), -value
+        walker, value, sign = scu.overlap_continued(walker_new, roots_old, trial_data)
+        return (walker[0].at[:, 0].multiply(-1.0), walker[1]), -value, -sign
 
     meas = replace(meas, overlap_continued=spy)
     params = QmcParams(n_walkers=4, n_prop_steps=1, seed=1, n_eql_blocks=0, n_blocks=1)
@@ -292,6 +334,18 @@ def test_step_uses_the_continued_walker_and_overlap():
     assert calls
     stored = jax.vmap(scu.overlap, in_axes=(0, None))(new.walkers, trial)
     assert jnp.allclose(new.overlaps, stored, rtol=1e-10, atol=0.0)
+    assert new.guide_sign is None  # tracked only when the state carries it
+    tracked = prop.step(
+        state._replace(guide_sign=jnp.ones(4)),
+        params=params,
+        ham_data=ham,
+        trial_data=trial,
+        trial_ops=scu.make_sc_uccsd_trial_ops(sys),
+        meas_ops=meas,
+        meas_ctx=ctx,
+        prop_ctx=prop_ctx,
+    )
+    assert tracked.guide_sign.shape == (4,) and jnp.all(jnp.abs(tracked.guide_sign) == 1.0)
 
 
 @pytest.fixture(scope="module")
@@ -887,10 +941,11 @@ def test_guide_step_continues_the_all_kind_roots(kind, walker_kind, representati
     roots_old = scu.overlap_factors(w_old, guide)[1]
     # A non-principal estimator branch: every continued root flips with it.
     branch_old = -all_principal_roots(w_old, estimator)
-    walker, overlap_new, branch = scu_meas.overlap_continued_branch(
+    walker, overlap_new, sign, branch = scu_meas.overlap_continued_branch(
         w_new, roots_old, branch_old, guide
     )
-    walker_ref, overlap_ref = scu.overlap_continued(w_new, roots_old, guide)
+    walker_ref, overlap_ref, sign_ref = scu.overlap_continued(w_new, roots_old, guide)
+    assert sign == sign_ref
     principal = all_principal_roots(w_new, estimator)
     branch_ref = jnp.where(jnp.real(principal / branch_old) < 0.0, -principal, principal)
     for a, b in zip(jax.tree.leaves(walker), jax.tree.leaves(walker_ref)):

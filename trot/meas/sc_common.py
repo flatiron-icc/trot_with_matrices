@@ -1036,6 +1036,9 @@ def retune_component_sampling(
         overlap = partial(wk.vmap_chunked, n_chunks=n_chunks, in_axes=(0, None))
         guide = overlap(guide_meas_ops.overlap)(state.walkers, guide_data)
         reference = overlap(reference_overlap)(state.walkers, trial_data)
+        if state.guide_sign is not None:
+            # The stored walkers carry the continued guide's absorbed branch signs.
+            reference = reference / state.guide_sign
         walkers = state.walkers
         if branch_walkers is not None:
             walkers = branch_walkers(state.walkers, state.branch)

@@ -415,6 +415,8 @@ def _initial_projected_estimator(
         n_chunks=1,
         in_axes=(0, None),
     )(walker_0, estimator_data)[0]
+    if state.guide_sign is not None and not estimator_ops.is_guide_overlap:
+        reference_overlap_0 = reference_overlap_0 / state.guide_sign[0]
     estimator_weight_0 = jnp.sum(state.weights) * reference_overlap_0 / state.overlaps[0]
 
     return (
@@ -1485,6 +1487,10 @@ def run_mixed_estimator_qmc(
                 state.walkers, estimator_data
             )
         )
+    if guide_meas_ops.overlap_continued is not None and state.guide_sign is None:
+        # A continued guide absorbs branch signs into the walkers; estimator
+        # overlaps of the stored walkers are corrected by their product.
+        state = state._replace(guide_sign=jnp.ones_like(jnp.real(state.weights)))
     guide_branch = getattr(estimator_ops, "guide_branch", None)
     continue_branch = None if guide_branch is None else guide_branch(estimator_data, guide_data)
     if continue_branch is not None:

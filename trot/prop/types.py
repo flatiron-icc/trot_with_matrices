@@ -28,6 +28,10 @@ class PropState(NamedTuple):
     # Continued square roots of a multivalued estimator overlap, one row per
     # walker (EstimatorOps.branch_roots); None otherwise.
     branch: Any = None
+    # Product of the branch signs a continued guide absorbed into each walker
+    # (MeasOps.overlap_continued), when estimator overlaps are measured; None
+    # otherwise. The stored walker is the propagated one times this sign.
+    guide_sign: Any = None
 
 
 @dataclass(frozen=True)

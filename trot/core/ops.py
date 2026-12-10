@@ -318,21 +318,23 @@ class MeasOps:
     retune_block_energy: BlockEnergyRetuneFn | None = None
 
     # optional continuation for overlaps with square-root branches:
-    #   (walker_new, roots_old, trial_data) -> (walker_new', overlap_new)
+    #   (walker_new, roots_old, trial_data) -> (walker_new', overlap_new, sign)
     # roots_old are the old walker's principal roots, returned with its force
-    # bias by kernels[k_force_bias_roots]. walker_new' represents the same state
-    # as walker_new, rescaled so that ``overlap`` evaluates its branch continued
-    # from the old walker. The step uses it in place of ``overlap``.
-    overlap_continued: Callable[[Any, Any, Any], tuple[Any, jax.Array]] | None = None
+    # bias by kernels[k_force_bias_roots]. walker_new' is walker_new times the
+    # branch sign (+-1), so that ``overlap`` evaluates its branch continued from
+    # the old walker. The step uses it in place of ``overlap`` and accumulates
+    # the sign in PropState.guide_sign: every other overlap of the stored walker
+    # carries it.
+    overlap_continued: Callable[[Any, Any, Any], tuple[Any, jax.Array, jax.Array]] | None = None
 
     # optional overlap_continued that also continues the estimator's roots:
     #   (walker_new, roots_old, branch_old, trial_data)
-    #       -> (walker_new', overlap_new, branch_new)
+    #       -> (walker_new', overlap_new, sign, branch_new)
     # Installed by the driver from EstimatorOps.guide_branch. When it is set and
     # PropState.branch is present, the step carries the branch and the
     # mixed-estimator block does not evaluate EstimatorOps.branch_roots.
     overlap_continued_branch: (
-        Callable[[Any, Any, Any, Any], tuple[Any, jax.Array, jax.Array]] | None
+        Callable[[Any, Any, Any, Any], tuple[Any, jax.Array, jax.Array, jax.Array]] | None
     ) = None
 
     def has_kernel(self, name: str) -> bool:
@@ -415,6 +417,10 @@ class EstimatorOps:
     # MeasOps.overlap_continued_branch, or None: a guide whose overlap forms
     # these roots continues them in its own step.
     guide_branch: Callable[[Any, Any], Callable | None] | None = None
+    # ``reference_overlap`` is the continued guide's own overlap, which already
+    # carries the guide's absorbed branch sign (PropState.guide_sign). Every other
+    # reference overlap of a stored walker is divided by that sign.
+    is_guide_overlap: bool = False
 
     def __post_init__(self) -> None:
         if not self.component_names:

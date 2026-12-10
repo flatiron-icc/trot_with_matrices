@@ -114,6 +114,8 @@ def dump_prop_state_npz(
 
     if state.branch is not None:
         arrays["branch"] = np.asarray(jax.device_get(state.branch))
+    if state.guide_sign is not None:
+        arrays["guide_sign"] = np.asarray(jax.device_get(state.guide_sign))
     walkers = jax.device_get(state.walkers)
     if isinstance(walkers, tuple):
         for i, walker in enumerate(walkers):
@@ -149,6 +151,7 @@ def load_prop_state_npz(path: str | Path) -> PropState:
         e_estimate=jnp.asarray(data["e_estimate"]),
         node_encounters=jnp.asarray(data["node_encounters"]),
         branch=jnp.asarray(data["branch"]) if "branch" in data.files else None,
+        guide_sign=jnp.asarray(data["guide_sign"]) if "guide_sign" in data.files else None,
     )
 
 
@@ -633,6 +636,9 @@ def block_mixed_estimator(
         n_chunks=params.n_chunks,
         in_axes=(0, None),
     )(state.walkers, estimator_data)
+    if state.guide_sign is not None and not estimator_ops.is_guide_overlap:
+        # The stored walkers carry the continued guide's absorbed branch signs.
+        reference_overlaps = reference_overlaps / state.guide_sign
     estimator_walkers = state.walkers
     branch_walkers = getattr(estimator_ops, "branch_walkers", None)
     if branch_roots is not None and branch_walkers is not None:
@@ -731,13 +737,20 @@ def block_mixed_estimator(
         guide_meas_ops,
     )
     zeta = jax.random.uniform(key_sr)
-    if branch_roots is None:
-        walkers_sr, weights_sr = sr_fn(state.walkers, state.weights, zeta, sys.walker_kind)
-        branch_sr = state.branch
-    else:
-        walkers_sr, weights_sr, branch_sr = sr_fn(
-            state.walkers, state.weights, zeta, sys.walker_kind, payload=state.branch
+    # Per-walker state that follows the copies: estimator roots, guide signs.
+    payload = {}
+    if branch_roots is not None:
+        payload["branch"] = state.branch
+    if state.guide_sign is not None:
+        payload["guide_sign"] = state.guide_sign
+    if payload:
+        walkers_sr, weights_sr, payload = sr_fn(
+            state.walkers, state.weights, zeta, sys.walker_kind, payload=payload
         )
+    else:
+        walkers_sr, weights_sr = sr_fn(state.walkers, state.weights, zeta, sys.walker_kind)
+    branch_sr = payload.get("branch", state.branch)
+    guide_sign_sr = payload.get("guide_sign", state.guide_sign)
     overlaps_sr = wk.vmap_chunked(
         guide_meas_ops.overlap,
         n_chunks=params.n_chunks,
@@ -749,6 +762,7 @@ def block_mixed_estimator(
         overlaps=overlaps_sr,
         rng_key=key_next,
         branch=branch_sr,
+        guide_sign=guide_sign_sr,
     )
 
     scalars = {

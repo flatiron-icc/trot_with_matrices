@@ -388,17 +388,18 @@ def overlap_continued_branch(walker_new, roots_old, branch_old, trial_data: ScUT
     applications gives every slot's principal roots ``q``. The guide's slots
     continue its overlap from ``roots_old``; every root is continued from the
     estimator's ``branch_old`` as by the mixed-estimator block, ``r = +-q`` with
-    ``Re(r / r_old) >= 0``. Returns ``(walker_new', overlap_new, branch_new)``.
+    ``Re(r / r_old) >= 0``. Returns ``(walker_new', overlap_new, sign, branch_new)``.
     """
     dets, greens = half_greens(walker_new, trial_data)
     _, mats = _all_amplitude_matrices(trial_data, excitation_ratios(trial_data, greens))
     q_all = principal_roots(mats)
     kind = SC_CCSD_KINDS.index(trial_data.kind)
     rows = [2 * i + s for i, slot in enumerate(sc_all.SLOTS) if slot.kind == kind for s in range(2)]
-    walker, overlap_new = continue_overlap(
+    walker, overlap_new, sign = continue_overlap(
         walker_new, dets[0] * dets[1], q_all[np.array(rows)], roots_old, trial_data
     )
-    return walker, overlap_new, jnp.where(jnp.real(q_all / branch_old) < 0.0, -q_all, q_all)
+    branch = jnp.where(jnp.real(q_all / branch_old) < 0.0, -q_all, q_all)
+    return walker, overlap_new, sign, branch
 
 
 def guide_branch(estimator_data: ScUTrial, guide_data):

@@ -437,4 +437,5 @@ def shard_prop_state(state: PropState, mesh: Mesh | None) -> PropState:
             if state.branch is None
             else tree_util.tree_map(lambda a: shard_first_axis(a, mesh), state.branch)
         ),
+        guide_sign=None if state.guide_sign is None else shard_first_axis(state.guide_sign, mesh),
     )
