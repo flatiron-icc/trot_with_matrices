@@ -57,7 +57,13 @@ from ..core.system import System
 from .ptuccsd import get_rdm1 as _projector_rdm1
 from .ptuccsd import thouless_mo_from_t1
 from .ptuccsd_modes import factorize_t2_modes
-from .sc_ccsd import SC_CCSD_FORMS, _real_linear, modes_apply, occupied_is_identity
+from .sc_ccsd import (
+    SC_CCSD_FORMS,
+    _real_linear,
+    check_pair_symmetric,
+    modes_apply,
+    occupied_is_identity,
+)
 
 _CHANNELS = {False: ("full",), True: ("same", "opposite")}
 # Archive families of the stored same- and opposite-spin operators, in storage
@@ -405,6 +411,8 @@ def make_sc_uccsd_trial_data(
         raise ValueError("t2aa and t2bb must have shape (o, v, o, v).")
     if t2["ab"].shape != (noa, nva, nob, nvb):
         raise ValueError(f"t2ab must have shape {(noa, nva, nob, nvb)}, got {t2['ab'].shape}.")
+    for block in ("aa", "bb"):
+        check_pair_symmetric(t2[block], "t2" + block)
     mos = []
     for spin, (o, v) in zip("ab", ((noa, nva), (nob, nvb))):
         if f"mo_t_{spin}" in data:
@@ -463,6 +471,14 @@ def make_sc_uccsd_mode_trial_data(
     norb = mo_coeff_b.shape[0]
     t1 = [np.asarray(first[name]) for name in ("t1a", "t1b")]
     (noa, nva), (nob, nvb) = t1[0].shape, t1[1].shape
+    for record in channels[1:]:
+        if not all(
+            np.array_equal(np.asarray(record[name]), value)
+            for name, value in (("mo_coeff_b", mo_coeff_b), ("t1a", t1[0]), ("t1b", t1[1]))
+        ):
+            raise ValueError("The mode records disagree on mo_coeff_b, t1a or t1b.")
+    if noa + nva > norb or nob + nvb > norb:
+        raise ValueError(f"Spin orbitals ({noa + nva}, {nob + nvb}) exceed the {norb} orbitals.")
     if sys is not None and ((noa, nob) != tuple(sys.nelec) or norb != sys.norb):
         raise ValueError(
             f"SC-UCCSD modes ({noa}, {nob}) electrons in {norb} orbitals do not match "

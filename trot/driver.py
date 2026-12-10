@@ -1480,13 +1480,18 @@ def run_mixed_estimator_qmc(
             mesh=mesh,
         )
     branch_roots = getattr(estimator_ops, "branch_roots", None)
-    if branch_roots is not None and state.branch is None:
-        # The initial walkers define the principal branch of the estimator roots.
-        state = state._replace(
-            branch=wk.vmap_chunked(branch_roots, n_chunks=params.n_chunks, in_axes=(0, None))(
-                state.walkers, estimator_data
-            )
-        )
+    if branch_roots is not None:
+        roots_fn = wk.vmap_chunked(branch_roots, n_chunks=params.n_chunks, in_axes=(0, None))
+        if state.branch is None:
+            # The initial walkers define the principal branch of the estimator roots.
+            state = state._replace(branch=roots_fn(state.walkers, estimator_data))
+        else:
+            expected = jax.eval_shape(roots_fn, state.walkers, estimator_data)
+            if (state.branch.shape, state.branch.dtype) != (expected.shape, expected.dtype):
+                raise ValueError(
+                    f"The supplied branch state {state.branch.shape} {state.branch.dtype} does "
+                    f"not fit this estimator's roots {expected.shape} {expected.dtype}."
+                )
     if guide_meas_ops.overlap_continued is not None and state.guide_sign is None:
         # A continued guide absorbs branch signs into the walkers; estimator
         # overlaps of the stored walkers are corrected by their product.

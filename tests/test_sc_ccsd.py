@@ -131,6 +131,17 @@ def test_force_bias_and_energy_are_exact_overlap_derivatives(kind, core, outer):
         assert jnp.allclose(energy, e_ref, rtol=1e-10, atol=1e-10), (energy, e_ref)
 
 
+def test_dense_builder_rejects_pair_asymmetric_doubles():
+    norb, nocc = 9, 4
+    sys = System(norb=norb, nelec=(nocc, nocc), walker_kind="restricted")
+    data = _random_sc_data(jax.random.PRNGKey(1), norb, nocc)
+    make_sc_ccsd_trial_data(data, sys, kind="sc_ccsd")
+    t2 = np.array(data["t2"])
+    t2[0, 0, 1, 1] += 0.1
+    with pytest.raises(ValueError, match="pair symmetric"):
+        make_sc_ccsd_trial_data({**data, "t2": t2}, sys, kind="sc_ccsd")
+
+
 def test_general_occupied_block_energy_is_exact_overlap_derivative():
     """Occupied orbitals rotated off the Thouless form use the general ``C_occ`` contraction."""
     norb, nocc, nchol = 9, 4, 11

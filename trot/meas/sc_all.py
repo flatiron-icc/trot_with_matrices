@@ -570,16 +570,16 @@ def population_statistics(
     batch = math.ceil(n_walkers / min(n_walker_chunks, n_walkers))
     candidate = np.asarray(jax.device_get(candidate_weights), dtype=np.complex128)
 
-    def batches():
-        for start in range(0, n_walkers, batch):
-            stop = min(start + batch, n_walkers)
-            index = np.minimum(start + np.arange(batch, dtype=np.int32), n_walkers - 1)
-            yield start, stop, _common_batch(
-                walkers[jnp.asarray(index)], ham_data, meas_ctx, trial_data
-            )
+    # Each batch's walker part is computed once and used by both passes.
+    batches = []
+    for start in range(0, n_walkers, batch):
+        stop = min(start + batch, n_walkers)
+        index = np.minimum(start + np.arange(batch, dtype=np.int32), n_walkers - 1)
+        common = _common_batch(walkers[jnp.asarray(index)], ham_data, meas_ctx, trial_data)
+        batches.append((start, stop, common))
 
     kind_weights = None
-    for start, stop, common in batches():
+    for start, stop, common in batches:
         n_valid = stop - start
         ratios = np.asarray(jax.device_get(common.ratios), dtype=np.complex128)[:n_valid]
         if kind_weights is None:
@@ -600,7 +600,7 @@ def population_statistics(
     n_columns = kind_weights.shape[1]
     second = np.zeros((n_columns, n_chol))
     energies = np.zeros(n_columns, dtype=np.complex128)
-    for start, stop, common in batches():
+    for start, stop, common in batches:
         n_valid = stop - start
         norm_b = np.zeros((batch, n_columns), dtype=np.complex128)
         norm_b[:n_valid] = normalized[start:stop]

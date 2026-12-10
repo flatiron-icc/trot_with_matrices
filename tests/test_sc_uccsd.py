@@ -117,6 +117,53 @@ def test_force_bias_and_energy_are_exact_overlap_derivatives(kind, walker_kind, 
         assert jnp.allclose(energy, e_ref, rtol=1e-10, atol=1e-10), (energy, e_ref)
 
 
+def test_builders_reject_inconsistent_inputs():
+    norb, nocc, nvir = 8, (3, 2), (4, 5)
+    sys = System(norb=norb, nelec=nocc, walker_kind="unrestricted")
+    data = _random_u_data(7, norb, nocc, nvir)
+    make_sc_uccsd_trial_data(data, sys, kind="sc_ccsd")
+    t2aa = np.array(data["t2aa"])
+    t2aa[0, 0, 1, 1] += 0.1
+    with pytest.raises(ValueError, match="pair symmetric"):
+        make_sc_uccsd_trial_data({**data, "t2aa": t2aa}, sys, kind="sc_ccsd")
+    # Mode records built from different singles amplitudes.
+    t2 = [data["t2" + block] for block in ("aa", "ab", "bb")]
+    records = []
+    for i, family in enumerate(scu.channel_families("sc_ccsd")):
+        modes = scu.factorize_sc_uccsd_modes(*t2, family=family, threshold=0.0)
+        t1a = data["t1a"] + (0.01 if i else 0.0)
+        records.append(
+            {
+                "mo_coeff_b": data["mo_coeff_b"],
+                "t1a": t1a,
+                "t1b": data["t1b"],
+                "eigenvalues": modes.eigenvalues,
+                "modes": modes.modes,
+            }
+        )
+    with pytest.raises(ValueError, match="disagree"):
+        scu.make_sc_uccsd_mode_trial_data(records, sys, kind="sc_ccsd", mixed_precision=False)
+
+
+def test_driver_rejects_a_branch_state_that_does_not_fit_the_estimator(oh_uccsd):
+    from trot.prop.types import QmcParams
+    from trot.setup import setup
+    from trot.staging import stage
+
+    params = QmcParams(dt=0.005, n_walkers=4, n_prop_steps=2, n_eql_blocks=0, n_blocks=1, seed=3)
+    job = setup(
+        stage(oh_uccsd),
+        guide="sc_ccsd_ns",
+        estimator="sc_ccsd_all",
+        mixed_precision=False,
+        params=params,
+    )
+    state, _ = job.prepare_runtime()
+    bad = state._replace(branch=jnp.ones((4, 1), dtype=jnp.complex128))
+    with pytest.raises(ValueError, match="does not fit"):
+        job.kernel(state=bad)
+
+
 @pytest.mark.parametrize("walker_kind", ["restricted", "unrestricted"])
 def test_general_occupied_blocks_energy_is_exact_overlap_derivative(walker_kind):
     """Occupied orbitals rotated off the Thouless form use the general ``C_occ,s`` contraction."""

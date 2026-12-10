@@ -128,6 +128,18 @@ def occupied_is_identity(mo_t: np.ndarray) -> bool:
     return bool(np.array_equal(np.asarray(mo_t)[:nocc], np.eye(nocc)))
 
 
+def check_pair_symmetric(t2: np.ndarray, name: str = "t2") -> None:
+    """Raise unless ``t2[i,a,j,b] = t2[j,b,i,a]``: the Frobenius norm of the difference
+    must be at most 1e-10 times ``max(||t2||, 1)`` (the threshold of
+    :func:`trot.trial.cisd_modes.factorize_cisd_k_modes`; the floor of 1 keeps rounding
+    in a vanishing block, e.g. same-spin pairs with one virtual, from counting)."""
+    t2 = np.asarray(t2)
+    scale = max(float(np.linalg.norm(t2)), 1.0)
+    error = float(np.linalg.norm(t2 - t2.transpose(2, 3, 0, 1))) / scale
+    if error > 1.0e-10:
+        raise ValueError(f"{name} is not pair symmetric: scaled error {error:.3e}.")
+
+
 def _reference_rows(mo_t: np.ndarray, nocc: int, nvir: int) -> int:
     """Leading orbital rows that can be nonzero in ``[mo_t^*, S_v]``."""
     retained = nocc + nvir
@@ -470,6 +482,7 @@ def make_sc_ccsd_trial_data(
         raise ValueError(f"t2 shape {t2.shape} does not fit mo_t shape {mo_t.shape}.")
     if mo_t.shape[1] + nvir > mo_t.shape[0]:
         raise ValueError("Retained virtual orbitals exceed the orbital space.")
+    check_pair_symmetric(t2)
     kernels = tuple(jnp.asarray(k) for k in channel_pair_matrices(t2, spin_separated))
     return ScCcsdTrial(
         mo_t=jnp.asarray(mo_t),
